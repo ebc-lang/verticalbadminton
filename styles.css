@@ -125,7 +125,7 @@ svg.lucide { width:1em; height:1em; stroke-width:2; flex-shrink:0; vertical-alig
 .badge { display:inline-flex; align-items:center; justify-content:center; min-width:20px; height:20px; padding:0 6px; border-radius:5px; font-size:.7rem; font-weight:700; background:var(--green-bg2); color:var(--green); }
 
 /* ========== MAIN LAYOUT ========== */
-.app-main { display:flex; height:calc(100vh - 54px); padding:16px; gap:16px; min-width:0; }
+.app-main { display:flex; height:calc(100vh - 54px); height:calc(100dvh - 54px); padding:16px; gap:16px; min-width:0; }
 
 /* LEFT: 코트(top) + 매칭(bottom) — 2/3 */
 .section-left { flex:2; display:flex; flex-direction:column; gap:16px; min-height:0; min-width:0; overflow-y:auto; overflow-x:hidden; }
@@ -479,8 +479,6 @@ svg.lucide { width:1em; height:1em; stroke-width:2; flex-shrink:0; vertical-alig
 .preview-vs { font-size:.88rem; font-weight:900; color:var(--txt3); }
 .preview-actions { display:flex; gap:8px; margin-top:12px; }
 .preview-actions .btn { flex:1; justify-content:center; padding:6px 0; font-size:.78rem; border-radius:var(--r); }
-.preview-selecting { display:flex; flex-direction:column; align-items:center; padding:18px; text-align:center; border:1px solid var(--green-border); border-radius:var(--r); gap:4px; background:var(--green-bg); }
-.preview-selecting .count { font-size:1.3rem; font-weight:800; color:var(--green); }
 
 /* ========== QUEUE ========== */
 .queue-area { flex:1; display:flex; flex-direction:column; min-height:0; border-top:1px solid var(--brd); }
@@ -671,7 +669,7 @@ svg.lucide { width:1em; height:1em; stroke-width:2; flex-shrink:0; vertical-alig
 /* TABLET LANDSCAPE (max 1200px) */
 @media(max-width:1200px) {
     html { font-size:12.5px; }
-    .app-main { height:calc(100vh - 54px); padding:10px; gap:10px; }
+    .app-main { padding:10px; gap:10px; }
     .section-left { overflow-y:auto; gap:10px; }
     .section-right { max-width:280px; }
 
@@ -709,8 +707,6 @@ svg.lucide { width:1em; height:1em; stroke-width:2; flex-shrink:0; vertical-alig
     .preview-label, .preview-type { font-size:.58rem; top:-7px; }
     .preview-team .team-player { padding:3px 6px; font-size:.72rem; }
     .preview-vs { font-size:.72rem; }
-    .preview-selecting { padding:10px; }
-    .preview-selecting .count { font-size:1rem; }
 
     /* 대기게임 영역 최대화 */
     .queue-area { min-height:0; flex:1; }
@@ -832,17 +828,11 @@ svg.lucide { width:1em; height:1em; stroke-width:2; flex-shrink:0; vertical-alig
     display:flex; align-items:center; justify-content:space-between; gap:10px;
     padding:8px 14px; background:var(--bg2); border-bottom:1px solid var(--brd); flex-wrap:wrap;
 }
-.rule-tabs { display:flex; gap:4px; }
-.rule-tab {
-    padding:5px 11px; font-size:.72rem; font-weight:600; cursor:pointer;
-    background:#fff; color:var(--txt2); border:1px solid var(--brd2); border-radius:var(--r);
-    transition:all .12s;
-}
-.rule-tab:hover { color:var(--purple); border-color:var(--purple); }
-.rule-tab.active { background:var(--purple); border-color:var(--purple); color:#fff; }
+.rule-info { font-size:.72rem; color:var(--txt2); }
+.rule-info b { color:var(--txt); font-weight:700; }
 .rule-rest-ctrl { display:flex; align-items:center; gap:7px; font-size:.7rem; color:var(--txt2); font-weight:600; }
-.rule-rest-ctrl input[type=range] { width:96px; accent-color:var(--purple); cursor:pointer; }
-.rule-rest-ctrl #restThresholdVal { font-weight:800; color:var(--purple); min-width:42px; text-align:right; }
+.rule-rest-ctrl input[type=range] { width:96px; accent-color:var(--green); cursor:pointer; }
+.rule-rest-ctrl #restThresholdVal { font-weight:800; color:var(--green); min-width:42px; text-align:right; }
 
 /* 초기화 버튼 (헤더) */
 .btn-reset { padding:9px 12px; font-size:.78rem; background:#fff; color:var(--txt3); border:1px solid var(--brd2); }
@@ -858,7 +848,109 @@ svg.lucide { width:1em; height:1em; stroke-width:2; flex-shrink:0; vertical-alig
 
 @media (max-width:768px) {
     .rule-selector { padding:6px 10px; gap:6px; }
-    .rule-tab { padding:5px 9px; font-size:.68rem; }
     .rule-rest-ctrl input[type=range] { width:80px; }
     .header-right .btn-reset { font-size:.65rem; padding:4px 8px; }
+}
+
+/* ========== 직접 매칭 추천 ========== */
+.reco-box { border:1px solid var(--green-border); border-radius:var(--r-lg); overflow:hidden; background:#fff; }
+.reco-head { display:flex; align-items:center; gap:10px; padding:8px 12px; background:var(--green-bg); }
+.reco-head .count { white-space:nowrap; font-size:1.15rem; font-weight:800; color:var(--green); }
+.reco-guide { flex:1; font-size:.78rem; color:var(--txt2); }
+.reco-chips { display:flex; flex-wrap:wrap; gap:4px; min-width:0; }
+.reco-box > .reco-chips { padding:8px 12px; background:var(--green-bg); border-bottom:1px solid var(--green-border); }
+.reco-row { display:flex; align-items:flex-start; gap:6px; padding:8px 10px; }
+.reco-row + .reco-row { border-top:1px solid var(--brd); }
+.reco-row .reco-kind { width:50px; margin-top:4px; }
+.reco-none { font-size:.75rem; color:var(--txt3); padding:5px 0; }
+.reco-chip {
+    display:inline-flex; align-items:center; gap:5px; padding:3px 6px 3px 3px;
+    font-family:inherit; font-size:.76rem; font-weight:700; color:var(--txt);
+    background:#fff; border:1px solid var(--brd2); border-radius:var(--r); cursor:pointer; transition:all .12s;
+}
+.reco-chip:hover { border-color:var(--green); background:var(--green-bg); }
+.reco-chip { white-space:nowrap; }
+.reco-chip.picked { border-color:var(--green); }
+.reco-chip .pr-lv { width:20px; }
+.reco-chip svg.lucide { width:.8rem; height:.8rem; color:var(--txt3); }
+.reco-kind { flex-shrink:0; padding:3px 6px; font-size:.68rem; font-weight:700; line-height:1.2; text-align:center; border-radius:4px; }
+.reco-kind.k-m { background:var(--blue-bg); color:var(--blue); }
+.reco-kind.k-f { background:var(--pink-bg); color:var(--pink); }
+.reco-kind.k-mix { background:var(--purple-bg); color:var(--purple); }
+.reco-kind.k-sp { background:var(--amber-bg); color:var(--amber); }
+.pr.reco { background:var(--green-bg); }
+.pr.selected { background:var(--green-bg2); }
+.pr-reco { display:inline-flex; align-items:center; gap:4px; flex-shrink:0; margin-right:4px; }
+.pr-reco b { font-size:.72rem; font-weight:800; color:var(--green); }
+.preview-check { display:flex; gap:6px; margin-top:10px; font-size:.76rem; font-weight:600; line-height:1.5; color:var(--green); }
+.preview-check svg.lucide { margin-top:.25em; }
+.preview-check.warn { color:var(--amber); }
+
+/* 도착 확인 */
+.arrive-count { font-size:.92rem; font-weight:700; margin-bottom:4px; }
+.arrive-list { display:flex; flex-wrap:wrap; gap:6px; }
+.arrive-chip { padding:6px 12px; font-family:inherit; font-size:.82rem; font-weight:700; color:var(--txt2); background:#fff; border:1px solid var(--brd2); border-radius:var(--r); cursor:pointer; }
+.arrive-chip.active { color:var(--green-d); background:var(--green-bg2); border-color:var(--green); }
+
+/* 추천이 길어져도 대기 게임 영역이 사라지지 않게 */
+.preview-area { min-height:0; overflow-y:auto; padding-top:10px !important; } /* 위쪽 여백은 미리보기 제목이 테두리에 걸쳐 있어 필요 */
+.queue-area { min-height:110px; }
+
+/* 태블릿: 추천이 3개 붙어도 줄이 밀리지 않게 */
+@media (max-width:1200px) {
+    .pr-reco { gap:2px; margin-right:0; }
+    .pr-reco .reco-kind { padding:3px 4px; font-size:.65rem; }
+}
+
+/* 태블릿 가로: 명단이 두 줄이라 유형만 표시 */
+@media (min-width:1025px) and (max-width:1200px) {
+    .pr-reco b { display:none; }
+}
+
+/* 태블릿 세로 (아이패드 미니): 코트 3개를 한 화면에 */
+@media (min-width:601px) and (max-width:768px) {
+    .court-card { flex:1 0 130px; }
+    .court-top { flex-wrap:wrap; gap:4px; padding:8px 10px; }
+    .court-body { padding:8px; }
+    .court-team { flex-direction:column; align-items:flex-start; gap:4px; padding:6px 8px; }
+    .court-foot { padding:8px; }
+    .panel-toggle { width:28px; }
+    .app-main { gap:8px; }
+}
+
+/* 높이가 낮은 화면 (아이패드 미니 가로): 인원을 고르는 동안 추천에 공간을 양보 */
+@media (max-height:760px) and (min-width:769px) {
+    .panel-match.selecting .rule-selector { display:none; }
+    .reco-head { padding:6px 10px 0; }
+    .reco-box > .reco-chips { padding:6px 10px; }
+    .reco-row { padding:5px 10px; }
+    .panel-match .panel-head { padding:6px 12px; }
+    .pair-list { padding:5px 8px; }
+    .panel-players .panel-foot { padding:6px 12px; }
+}
+
+/* 휴대폰은 폭이 좁아 추천을 매칭 패널에만 표시 */
+@media (max-width:600px) {
+    .pr-reco { display:none; }
+    .reco-row { flex-direction:column; gap:4px; }
+    .reco-row .reco-kind { margin-top:0; }
+    .reco-guide { white-space:nowrap; font-size:.7rem; }
+    .rule-rest-ctrl label { white-space:nowrap; }
+}
+
+/* 터치 기기: 손가락으로 누르기 쉬운 크기 */
+@media (hover:none) and (pointer:coarse) {
+    .btn, .search-input, .pr-status-select { min-height:32px; }
+    .court-foot .btn, .preview-actions .btn, .modal-bot .btn, #btnAutoMatch { min-height:38px; }
+    .type-tab, .chip { min-height:32px; padding-left:11px; padding-right:11px; }
+    .reco-chip { min-height:32px; }
+    .reco-row .reco-kind { margin-top:8px; }
+    .arrive-chip { min-height:38px; }
+    .pr-shuttle { width:26px; height:26px; }
+    .pr-header .h-shuttle { width:26px; }
+    .btn-icon, .btn-x, .btn-court-toggle { min-width:32px; min-height:32px; justify-content:center; }
+    .pr-lastgame { padding:6px 7px; }
+    .pr { padding-right:26px; }
+    .pr-header { padding-right:26px; }
+    .pr-del { opacity:.6; right:0; width:24px; height:32px; }
 }

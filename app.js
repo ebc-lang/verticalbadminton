@@ -1,13 +1,15 @@
 /* ============================================
    버티컬 배드민턴 매칭 시스템 v2
    ============================================
-   매칭 규칙:
-   1. 급수 차이 최소화 (비슷한 급수끼리 우선)
-   2. 여자A 1명일 때: 남자 B~D와 3:1 매칭 허용
-   3. 남복/여복 우선, 혼복 동적 조절
-   4. 순수 대기자 기반 · 대기열 최대 2게임
-   5. 8게임 이상 쉬지 않도록 강제 배정
-   6. 같은 4명 조합 반복 방지 · 게임수 균등 (점수 기반)
+   매칭 규칙 (자세한 내용은 README의 매칭 규칙):
+   1. 비슷한 급수끼리, 팀 합 차이 1점 이내 우선
+   2. 같은 상대 · 여자 혼복 · 대기 게임 수는 기다리는 인원에 따라 조절 (CONFIG.LIMITS)
+   3. 남3·여1 / 여3·남1 허용 (소수 성별 급수 보정)
+   4. 고정 파트너는 자동 3게임까지
+   5. 혼복은 남자 급수가 높은 팀 우선
+   6. 2연속까지, 6게임 쉬면 우선 투입
+   7. 셔틀콕 체크 = 도착. 늦게 온 사람은 첫 게임만 조금 우선, 이후 평균에 맞춤
+   직접 매칭은 제한 없이 가능하고, 고르는 동안 규칙에 맞는 인원을 추천
    ============================================ */
 
 const CONFIG = {
@@ -19,21 +21,25 @@ const CONFIG = {
     APPS_SCRIPT_URL: 'https://script.google.com/macros/s/AKfycbwkn8rg-pFcnaNz4_KFe_GgmxMeDuklGh6ln-bDpPjZk0vViCrabfTRNC8q9v4hAPs/exec',
     DEFAULT_COURTS: 3,
     LV: { A:5, B:4, C:3, D:2, E:1 },
-    // 여자A 3:1 예외: 여자A 2명 미만일 때 남자 B~D와 3:1 허용
-    FEMALE_A_31_MIN_MALE: 'B',  // 남자 최고급수 (A는 빡세니 B부터)
-    FEMALE_A_31_MAX_MALE: 'D',  // 남자 최저급수
-    MAX_REST: 8,
-    // 자동 매칭 대기열 최대 게임 수
-    MAX_QUEUE: 2,
-
-    // 최소 N게임 이내 같은 4인 조합 반복 금지
-    MIN_NO_REPEAT: 5,
-    // 혼복 동적 패널티 기본값 (남복/여복 우선)
-    MIXED_PENALTY_BASE: 60,
-    // 혼복 목표 비율 (0.15 = 약 15%, 7게임 중 1게임)
-    MIXED_TARGET_RATIO: 0.15,
-    // 최대 게임수 차이 제한 (이 이상 차이나면 매칭 제외)
-    MAX_GAME_DIFF: 2,
+    // 이 게임 수만큼 쉬면 다음 매칭에 먼저 투입 (화면에서 조절)
+    MAX_REST: 6,
+    // 연속 출전 최대 게임 수
+    MAX_STREAK: 2,
+    // 고정 파트너를 자동으로 함께 넣는 최대 게임 수
+    PAIR_MAX: 3,
+    // 1인당 자동 최대: 남3·여1의 여자 / 여3·남1의 모두
+    THREE_ONE_MAX: 2,
+    ONE_THREE_MAX: 1,
+    // 늦게 온 사람의 첫 게임은 이만큼 쉰 것으로 봄
+    LATE_REST_BONUS: 3,
+    // 기다리는 인원(도착한 인원 - 코트당 4명)별 기준. meet: 같은 상대, mixed: 여자 혼복, queue: 자동 대기 게임
+    LIMITS: [
+        { minWaiting:11, meet:3, mixed:2, queue:1 },
+        { minWaiting:6, meet:4, mixed:3, queue:1 },
+        { minWaiting:-Infinity, meet:6, mixed:5, queue:0 },
+    ],
+    // 직접 매칭에서 유형별로 추천할 인원 수
+    RECO_COUNT: 4,
 };
 
 const S = {
@@ -41,13 +47,9 @@ const S = {
     courts: [],
     queue: [],
     matchType: 'auto',
-    matchRule: 'balance',  // 매칭 규칙: balance(기존) | same(같은 급수) | similar(±1단계)
     selectedIds: [],
     pairs: [],          // 고정 파트너 [[playerId, playerId], ...]
     sheetMembers: [],
-    matchHistory: [],   // 과거 매칭 조합 기록 (Set of sorted id strings)
-    gameTypeHistory: [], // 게임 타입 히스토리 (남복/여복/혼복 비율 추적)
-    matchCounter: 0,    // 총 매칭 횟수 (비율 계산용)
     gameLog: [],        // 완료된 게임 기록 [{gameNum, type, court, teamA:[{name,level,gender}], teamB:[...], duration, time}]
     _cid:0, _pid:0, _gid:0,
     timers: {},
@@ -57,39 +59,6 @@ const $ = s => document.querySelector(s);
 const $$ = s => document.querySelectorAll(s);
 const genId = p => `${p}_${++S[`_${p[0]}id`]}`;
 const lvVal = lv => CONFIG.LV[lv] || 0;
-
-
-
-/**
- * 여자A 3:1 예외 체크
- * 조건: 여자A가 전체에서 2명 미만 + 남3여1 구성 + 여자가 A급 + 남자가 B~D 범위
- */
-function isFemaleA31Exception(four) {
-    const males = four.filter(p => p.gender === '남');
-    const females = four.filter(p => p.gender === '여');
-    
-    // 3:1 구성인지 (남3여1)
-    if (males.length !== 3 || females.length !== 1) return false;
-    
-    const female = females[0];
-    // 여자가 A급인지
-    if (female.level !== 'A') return false;
-    
-    // 전체 여자A가 2명 미만인지
-    const totalFemaleA = S.players.filter(p => p.gender === '여' && p.level === 'A' && (p.status === 'waiting' || p.status === 'playing')).length;
-    if (totalFemaleA >= 2) return false;
-    
-    // 남자 급수 범위 체크: B~D (A는 빡셈, E는 너무 차이남)
-    const minMaleLv = CONFIG.LV[CONFIG.FEMALE_A_31_MIN_MALE]; // B=4
-    const maxMaleLv = CONFIG.LV[CONFIG.FEMALE_A_31_MAX_MALE]; // D=2
-    const allMalesInRange = males.every(p => {
-        const lv = CONFIG.LV[p.level];
-        return lv >= maxMaleLv && lv <= minMaleLv; // D(2) ~ B(4)
-    });
-    
-    return allMalesInRange;
-}
-
 
 
 // ============ UTIL ============
@@ -123,6 +92,23 @@ function updateDate() {
 
 function closeModal(id) { $(`#${id}`).classList.remove('show'); }
 
+/** 공용 안내창. main: 강조 버튼, sub: 보조 버튼({label, fn}) */
+function showNotice({ title, head, info = '', desc, main, sub }) {
+    $('#noticeTitle').textContent = title;
+    $('#noticeHead').textContent = head;
+    $('#noticeInfo').textContent = info;
+    $('#noticeDesc').innerHTML = desc;
+    const bind = (el, b) => {
+        el.style.display = b ? '' : 'none';
+        if (!b) return;
+        el.textContent = b.label;
+        el.onclick = () => { closeModal('modalNotice'); b.fn?.(); };
+    };
+    bind($('#btnNoticeSub'), sub);
+    bind($('#btnNoticeMain'), main);
+    $('#modalNotice').classList.add('show');
+}
+
 // 출석 내보내기(구글시트 저장) 여부 표시 N/Y
 function setAttExportStatus(done) {
     const el = $('#attExportStatus');
@@ -154,7 +140,7 @@ function refreshAttExportStatus() {
 }
 
 // 매칭 기록용 키 생성 (4명 id 정렬)
-function matchKey(ids) { return [...ids].sort().join(','); }
+
 
 // ============ GOOGLE SHEETS ============
 function parseCSV(text) {
@@ -254,7 +240,7 @@ function confirmImport() {
     $$('#sheetList .sheet-item.checked').forEach(el => {
         const m = S.sheetMembers[+el.dataset.idx];
         if (m && !existing.has(m.name)) {
-            S.players.push({ id:genId('player'), name:m.name, level:m.level, gender:m.gender, status:'waiting', gameCount:0, restCount:0, selected:false, shuttle:false });
+            newPlayer(m.name, m.level, m.gender);
             existing.add(m.name); count++;
         }
     });
@@ -351,7 +337,10 @@ function startGame(cid) {
     court.game = { teamA:g.teamA, teamB:g.teamB, type:g.type, startTime:Date.now(), elapsed:0 };
     [...g.teamA,...g.teamB].forEach(pid => {
         const p = S.players.find(x => x.id === pid);
-        if (p) { p.status = 'playing'; p.selected = false; }
+        if (p) {
+            p.streak = p.gameCount > 0 && p.restCount === 0 ? (p.streak || 0) + 1 : 1;
+            p.status = 'playing'; p.selected = false;
+        }
     });
     S.selectedIds = S.selectedIds.filter(id => !g.teamA.includes(id) && !g.teamB.includes(id));
     S.timers[cid] = setInterval(() => {
@@ -388,12 +377,12 @@ function endGame(cid) {
     const playedIds = [...court.game.teamA, ...court.game.teamB];
     playedIds.forEach(pid => {
         const p = S.players.find(x => x.id === pid);
-        if (p) { p.status = 'waiting'; p.gameCount++; p.restCount = 0; }
+        if (p) { p.status = 'waiting'; p.gameCount++; p.restCount = 0; p.bonus = 0; }
     });
     // 안 나간 사람 restCount++
     const playedSet = new Set(playedIds);
     S.players.forEach(p => {
-        if (!playedSet.has(p.id) && (p.status === 'waiting')) p.restCount++;
+        if (!playedSet.has(p.id) && p.status === 'waiting' && isHere(p)) p.restCount++;
     });
     court.game = null;
     renderAll(); toast(`${court.name} 게임 종료`, 'info');
@@ -408,7 +397,7 @@ function cancelGame(cid) {
     const playedIds = [...court.game.teamA, ...court.game.teamB];
     playedIds.forEach(pid => {
         const p = S.players.find(x => x.id === pid);
-        if (p) { p.status = 'waiting'; }
+        if (p) { p.status = 'waiting'; p.streak = Math.max(0, (p.streak || 0) - 1); }
     });
     court.game = null;
     renderAll(); toast(`${court.name} 게임 취소됨 (기록 미반영)`, 'info');
@@ -427,7 +416,7 @@ function addManual() {
     const name = $('#inpName').value.trim();
     if (!name) { toast('이름을 입력하세요', 'err'); return; }
     if (S.players.some(p => p.name === name)) { toast('이미 등록된 이름', 'err'); return; }
-    S.players.push({ id:genId('player'), name, level:$('#inpLevel').value, gender:$('#inpGender').value, status:'waiting', gameCount:0, restCount:0, selected:false, shuttle:false });
+    newPlayer(name, $('#inpLevel').value, $('#inpGender').value);
     $('#inpName').value = '';
     closeModal('modalAdd'); renderAll(); toast(`${name} 추가됨`, 'ok');
 }
@@ -467,12 +456,20 @@ function toggleShuttle(pid, evt) {
     evt.stopPropagation();
     const p = S.players.find(x => x.id === pid);
     if (!p) return;
+    const wasHere = isHere(p);
     p.shuttle = !p.shuttle;
-    renderPlayers();
+    if (p.shuttle) {
+        if (p.status === 'late') setStatus(p, 'waiting');
+        arrive(p, 'shuttle', wasHere);
+    } else if (p.arrivedBy === 'shuttle' && !p.gameCount && p.status !== 'playing') {
+        // 잘못 체크했다가 해제한 경우 도착도 취소
+        p.arrivedAt = null; p.adj = 0; p.bonus = 0;
+    }
+    renderAll();
     toast(`${p.name} 셔틀콕 ${p.shuttle ? '제출' : '미제출'}`, 'info');
 }
 
-function toggleSelect(pid) {
+function toggleSelect(pid, confirmed = false) {
     const p = S.players.find(x => x.id === pid);
     if (!p || p.status === 'playing' || p.status === 'late') return;
     // 대기게임(대기열)에 이미 편성된 인원은 게임중인 인원과 동일하게 선택 불가
@@ -480,7 +477,13 @@ function toggleSelect(pid) {
         toast('이미 대기게임에 편성된 인원입니다', 'info');
         return;
     }
-    if (p.status === 'resting') p.status = 'waiting';
+    if (!p.selected && S.selectedIds.length >= 4) { toast('4명까지 선택할 수 있습니다', 'info'); return; }
+    const pair = S.pairs.find(pr => pr.includes(pid));
+    if (!p.selected && !confirmed && pair && S.selectedIds.includes(partnerOf(pid)) && pairGames(pair) >= CONFIG.PAIR_MAX) {
+        noticePairFull(pair, () => toggleSelect(pid, true));
+        return;
+    }
+    setStatus(p, 'waiting');
     p.selected = !p.selected;
     if (p.selected) S.selectedIds.push(pid);
     else S.selectedIds = S.selectedIds.filter(x => x !== pid);
@@ -511,11 +514,7 @@ function changeStatus(newStatus) {
     if (!dropdownTarget) return;
     const p = S.players.find(x => x.id === dropdownTarget);
     if (p && p.status !== 'playing') {
-        p.status = newStatus;
-        if (newStatus === 'late' || newStatus === 'resting') {
-            p.selected = false;
-            S.selectedIds = S.selectedIds.filter(id => id !== p.id);
-        }
+        setStatus(p, newStatus);
         renderAll();
         toast(`${p.name} → ${newStatus === 'waiting' ? '대기' : newStatus === 'resting' ? '휴식' : '늦참'}`, 'info');
     }
@@ -527,73 +526,290 @@ function changeStatus(newStatus) {
 function changeStatusDirect(pid, newStatus) {
     const p = S.players.find(x => x.id === pid);
     if (!p || p.status === 'playing') return;
-    p.status = newStatus;
-    if (newStatus === 'late' || newStatus === 'resting') {
-        p.selected = false;
-        S.selectedIds = S.selectedIds.filter(id => id !== p.id);
-    }
+    setStatus(p, newStatus);
     renderAll();
     toast(`${p.name} → ${newStatus === 'waiting' ? '대기' : newStatus === 'resting' ? '휴식' : '늦참'}`, 'info');
 }
 
+// ============ 도착 · 상태 전환 ============
+/** 오늘 셔틀콕 체크를 쓰는 날인지 (한 명이라도 체크했으면 체크 = 도착으로 봄) */
+function shuttleMode() { return S.players.some(p => p.shuttle); }
+
+/** 실제로 와 있는 사람인지. 아니면 자동 매칭 · 추천 · 쉼 계산에서 제외 */
+function isHere(p) {
+    if (p.status === 'late') return false;
+    return !shuttleMode() || !!(p.shuttle || p.arrivedAt) || p.gameCount > 0 || p.status === 'playing';
+}
+
+/** 다른 사람들의 평균 게임 수에 맞춰 순서를 정하도록 가산점(adj)을 줌. 실제 게임 수는 그대로 */
+function matchAverage(p) {
+    const X = matchContext();
+    const others = X.active.filter(x => x.id !== p.id);
+    if (!others.length) return;
+    const avg = others.reduce((s, x) => s + X.played(x), 0) / others.length;
+    p.adj = Math.max(0, Math.round(avg) - (X.count[p.id] || 0));
+}
+
+/** 늦게 온 사람: 첫 게임만 조금 우선하고 그다음부터는 평균에 맞춤. 첫 게임이 끝나기 전이면 제때 온 사람 */
+function joinLate(p) {
+    if (p.gameCount > 0 || !S.gameLog.length) return;
+    matchAverage(p);
+    p.bonus = Math.max(0, CONFIG.LATE_REST_BONUS - p.restCount);
+}
+
+/** 도착 처리 (셔틀콕 체크 · 늦참 해제 · 직접 매칭) */
+function arrive(p, by, wasHere = isHere(p)) {
+    if (p.arrivedAt) return;
+    p.arrivedAt = Date.now();
+    p.arrivedBy = by;
+    if (!wasHere) joinLate(p);
+}
+
+/** 명단에 추가. 셔틀콕을 쓰지 않는 날은 추가하면 바로 매칭 대상이라 늦게 온 사람인지 여기서 판단 */
+function newPlayer(name, level, gender) {
+    const p = { id:genId('player'), name, level, gender, status:'waiting', gameCount:0, restCount:0, selected:false, shuttle:false };
+    S.players.push(p);
+    if (!shuttleMode()) joinLate(p);
+}
+
+function setStatus(p, next) {
+    const prev = p.status;
+    if (prev === next) return;
+    if (prev === 'waiting') p.pausedAt = S.gameLog.length;
+    p.status = next;
+    if (next !== 'waiting') {
+        p.selected = false;
+        S.selectedIds = S.selectedIds.filter(id => id !== p.id);
+        return;
+    }
+    if (prev === 'late' && !p.arrivedAt && !p.gameCount) { arrive(p, 'status', false); return; }
+    // 쉬는 동안 다른 게임이 끝났을 때만 평균에 맞춤 (잘못 눌렀다 되돌린 경우는 그대로)
+    if (isHere(p) && S.gameLog.length > (p.pausedAt ?? S.gameLog.length)) { matchAverage(p); p.streak = 0; }
+}
+
 // ============ MATCHING ENGINE ============
-function isValidGender(players) {
-    const m = players.filter(p => p.gender === '남').length;
-    const f = players.filter(p => p.gender === '여').length;
-    
-    // 4:0 또는 2:2는 항상 OK
-    if (m === 4 || f === 4 || (m === 2 && f === 2)) return true;
-    
-    // 3:1 → 기본적으로 금지, 단 여자A 예외
-    if ((m === 3 && f === 1) || (m === 1 && f === 3)) {
-        return isFemaleA31Exception(players);
+// 점수는 낮을수록 좋은 매칭. 값은 시뮬레이션으로 정한 것이라 하나만 바꿔도 전체 균형이 달라짐
+const SPREAD_COST = [0, 3, 40, 170, 450, 900];   // 급수 차이별
+const DIFF_COST = [0, 3, 60, 250, 600, 900];     // 팀 합 차이별
+const costAt = (table, n) => table[Math.min(n, table.length - 1)];
+/** 같은 팀 남자가 여자보다 급수가 높으면 0, 같으면 6, 낮으면 큰 감점 */
+const manLowCost = gap => gap > 0 ? 0 : gap === 0 ? 6 : -150 * gap;
+const idKey = (a, b) => a < b ? `${a}|${b}` : `${b}|${a}`;
+
+/** 남복 / 여복 / 혼복 / 남3·여1 / 여3·남1 */
+function kindOf(four) {
+    return ['여복', '여3·남1', '혼복', '남3·여1', '남복'][four.filter(p => p.gender === '남').length];
+}
+
+/** 기록 · 시트에 남기는 유형. 3:1은 기존과 같이 '혼합' */
+function getGameType(four) {
+    const kind = kindOf(four);
+    return kind.includes('3') ? '혼합' : kind;
+}
+
+function limitsFor(waiting) { return CONFIG.LIMITS.find(l => waiting >= l.minWaiting); }
+
+/** 완료 + 진행중 + 대기 게임에서 매칭에 필요한 집계를 한 번에 계산 */
+function matchContext() {
+    const byId = new Map(S.players.map(p => [p.id, p]));
+    const byName = new Map(S.players.map(p => [p.name, p]));
+    const X = { count:{}, meet:{}, partner:{}, mixed:{}, threeOne:{}, oneThree:{} };
+    const inc = (o, k) => { o[k] = (o[k] || 0) + 1; };
+    const live = [...S.courts.map(c => c.game).filter(Boolean), ...S.queue].map(g => [g.teamA, g.teamB].map(t => t.map(id => byId.get(id))));
+    const done = S.gameLog.map(g => [g.teamA, g.teamB].map(t => t.map(p => byName.get(p.name))));
+    for (const teams of [...done, ...live]) {
+        const [tA, tB] = teams.map(t => t.filter(Boolean)); // 삭제된 선수 제외
+        const four = [...tA, ...tB];
+        four.forEach((p, i) => {
+            inc(X.count, p.id);
+            four.slice(i + 1).forEach(q => inc(X.meet, idKey(p.id, q.id)));
+        });
+        [tA, tB].forEach(t => { if (t.length === 2) inc(X.partner, idKey(t[0].id, t[1].id)); });
+        if (four.length < 4) continue;
+        const kind = kindOf(four);
+        const tally = { '혼복':X.mixed, '남3·여1':X.threeOne, '여3·남1':X.oneThree }[kind];
+        if (tally) four.forEach(p => inc(tally, p.id));
     }
-    
-    return false;
+    X.active = S.players.filter(p => (p.status === 'waiting' || p.status === 'playing') && isHere(p));
+    X.waiting = X.active.length - 4 * S.courts.length;
+    X.lim = limitsFor(X.waiting);
+    X.played = p => (X.count[p.id] || 0) + (p.adj || 0);
+    X.minPlayed = Math.min(...X.active.map(X.played));
+    // 지금 짜는 게임보다 먼저 들어갈 대기 게임 수 (빈 코트에 바로 들어갈 게임은 제외)
+    X.ahead = Math.max(0, S.queue.length - S.courts.filter(c => !c.game).length);
+    X.rest = p => p.restCount + (p.bonus || 0) + X.ahead;
+    const isActive = id => X.active.some(p => p.id === id);
+    X.pairs = S.pairs.map(pr => ({ ids:pr, on:pairGames(pr) < CONFIG.PAIR_MAX && pr.every(isActive), full:pairGames(pr) >= CONFIG.PAIR_MAX }));
+    return X;
 }
 
-function getGameType(players) {
-    const m = players.filter(p => p.gender === '남').length;
-    const f = players.filter(p => p.gender === '여').length;
-    if (m === 4) return '남복';
-    if (f === 4) return '여복';
-    if (m === 2 && f === 2) return '혼복';
-    if (m === 3 && f === 1) return '혼합'; // 여자A 3:1 예외
-    return '혼합';
+/** 3:1에서 소수 성별의 급수 보정: 남3·여1은 여자를 한 급수 낮게, 여3·남1은 남자를 한 급수 높게 */
+function handicapLevel(p, kind) {
+    const lv = lvVal(p.level);
+    if (kind === '남3·여1' && p.gender === '여') return lv - 1;
+    if (kind === '여3·남1' && p.gender === '남') return lv + 1;
+    return lv;
 }
 
-function bestSplit(four) {
-    const combos = [[[0,1],[2,3]], [[0,2],[1,3]], [[0,3],[1,2]]];
-    let best = null, bestDiff = Infinity;
-    const type = getGameType(four);
-    const ids = four.map(p => p.id);
-    // 4명 안에 둘 다 있는 고정 파트너가 서로 다른 팀으로 갈리는 분할인지
-    const splitsPair = tA => S.pairs.some(pr => pr.every(id => ids.includes(id)) && tA.filter(p => pr.includes(p.id)).length === 1);
-    // 1차: 성별 규칙 + 고정 파트너. 불가능하면(동성 페어가 낀 혼복 수동 선택 등) 고정 파트너만 지킴
-    for (const strict of [true, false]) {
-        for (const [aI, bI] of combos) {
-            const tA = aI.map(i => four[i]), tB = bI.map(i => four[i]);
-            if (splitsPair(tA)) continue;
-            if (strict && type === '혼복') {
-                if (tA.filter(p => p.gender === '남').length !== 1) continue;
-            }
-            // 혼합(3:1): 여자가 한쪽 팀에 포함되도록
-            if (strict && type === '혼합') {
-                const fInA = tA.filter(p => p.gender === '여').length;
-                const fInB = tB.filter(p => p.gender === '여').length;
-                if (fInA !== 1 && fInB !== 1) continue; // 여자가 한쪽에 1명
-            }
-            const diff = Math.abs(tA.reduce((s,p) => s+lvVal(p.level),0) - tB.reduce((s,p) => s+lvVal(p.level),0));
-            if (diff < bestDiff) { bestDiff = diff; best = { teamA:tA, teamB:tB, diff }; }
+const isPair = (a, b) => S.pairs.some(pr => pr.includes(a) && pr.includes(b));
+
+/** 4명을 두 팀으로 나누는 가장 좋은 방법. 고정 파트너는 항상 같은 팀 */
+function bestSplit(four, X) {
+    const kind = kindOf(four);
+    const options = [[0,1,2,3], [0,2,1,3], [0,3,1,2]].map(o => o.map(i => four[i]))
+        .filter(s => !S.pairs.some(pr => {
+            const idx = pr.map(id => s.findIndex(p => p.id === id));
+            return idx[0] >= 0 && idx[1] >= 0 && (idx[0] >> 1) !== (idx[1] >> 1);
+        }));
+    const isMixedTeams = s => s[0].gender !== s[1].gender && s[2].gender !== s[3].gender;
+    const proper = kind === '혼복' ? options.filter(isMixedTeams) : options;
+    let best = null;
+    // 동성 고정 파트너가 낀 2:2는 남녀 팀으로 나눌 수 없어 직접 매칭에서만 남복조 대 여복조로 허용
+    for (const s of (proper.length ? proper : options)) {
+        const v = s.map(p => handicapLevel(p, kind));
+        const sumA = v[0] + v[1], sumB = v[2] + v[3], diff = Math.abs(sumA - sumB);
+        let cost = costAt(DIFF_COST, diff), spread = Math.max(...v) - Math.min(...v), manLow = 0;
+        for (const t of [[s[0], s[1]], [s[2], s[3]]]) {
+            if (!isPair(t[0].id, t[1].id)) cost += 60 * (X.partner[idKey(t[0].id, t[1].id)] || 0);
+            if (t[0].gender === t[1].gender) continue;
+            const man = t.find(p => p.gender === '남'), woman = t.find(p => p.gender === '여');
+            const gap = lvVal(man.level) - lvVal(woman.level);
+            if (kind === '남3·여1') { if (-gap > 1) cost += 100; }  // 파트너는 한 급수 아래 남자 우선
+            else { cost += manLowCost(gap); if (gap < 0) manLow++; }
         }
-        if (best) return best;
+        if (kind === '혼복' && proper.length) {
+            // 혼복은 남자끼리, 여자끼리 급수를 비교
+            const gapOf = g => { const [a, b] = s.filter(p => p.gender === g).map(p => lvVal(p.level)); return Math.abs(a - b); };
+            const m = gapOf('남'), f = gapOf('여');
+            cost += costAt(SPREAD_COST, m) + costAt(SPREAD_COST, f);
+            spread = Math.max(m, f);
+        } else cost += costAt(SPREAD_COST, spread);
+        if (!best || cost < best.cost) best = { teamA:s.slice(0, 2), teamB:s.slice(2), sumA, sumB, diff, cost, spread, manLow, proper:!!proper.length };
     }
-    return { teamA:[four[0],four[3]], teamB:[four[1],four[2]], diff:99 };
+    return { ...best, kind };
+}
+
+/** 남3·여1에 어울리는 급수인지: 여자 C급 이상, 남자는 모두 1~2급수 아래 */
+function isThreeOneOK(four) {
+    const w = lvVal(four.find(p => p.gender === '여').level);
+    return w >= 3 && four.every(p => p.gender === '여' || (w - lvVal(p.level) >= 1 && w - lvVal(p.level) <= 2));
+}
+
+/**
+ * 4명 조합 평가 → { score, split, warns }
+ * fixed: 직접 고른 사람들. 이들끼리 이미 정해진 문제는 추천을 막지 않도록 warns에서 제외
+ */
+function evalFour(four, X, fixed = []) {
+    const split = bestSplit(four, X), kind = split.kind, lim = X.lim;
+    const isFixed = (...ps) => ps.every(p => fixed.includes(p.id));
+    const warns = [];
+    let score = split.cost;
+    if (!split.proper) warns.push('고정 파트너 때문에 남녀 팀으로 나눌 수 없음');
+    if (kind === '남3·여1' && !isThreeOneOK(four)) { score += 1000; warns.push('남3·여1은 여자 C급 이상과 1~2급수 아래 남자만 권장'); }
+    if (split.diff >= 2) warns.push(`팀 합 차이 ${split.diff}점`);
+    if (split.spread >= 3) warns.push('급수 차이가 큼');
+    if (split.manLow) warns.push('남자가 파트너 여자보다 급수가 낮음');
+
+    const over = (p, tally, max, label) => {
+        const n = tally[p.id] || 0;
+        if (n < max) return;
+        score += 400 * (n - max + 1);
+        warns.push(`${p.name} ${label} ${n + 1}게임째 (최대 ${max})`);
+    };
+    four.forEach((p, i) => {
+        if (kind === '혼복' && p.gender === '여') over(p, X.mixed, lim.mixed, '혼복');
+        if (kind === '남3·여1' && p.gender === '여') over(p, X.threeOne, CONFIG.THREE_ONE_MAX, '남3·여1');
+        if (kind === '여3·남1') over(p, X.oneThree, CONFIG.ONE_THREE_MAX, '여3·남1');
+
+        const more = X.played(p) - X.minPlayed, rest = X.rest(p), left = CONFIG.MAX_REST - rest;
+        score += 22 * more + 14 * more * more;
+        score -= 6 * rest + (left <= 0 ? 3000 * (1 - left) : left === 1 ? 250 : left === 2 ? 60 : 0);
+        if ((p.streak || 0) >= CONFIG.MAX_STREAK && rest === 0) {
+            score += 20000;
+            if (!isFixed(p)) warns.push(`${p.name} ${CONFIG.MAX_STREAK + 1}연속 출전`);
+        }
+        for (const q of four.slice(i + 1)) {
+            if (isPair(p.id, q.id)) continue;
+            const m = X.meet[idKey(p.id, q.id)] || 0;
+            score += m >= lim.meet ? 900 * (m - lim.meet + 1) : m === lim.meet - 1 ? 45 : 6 * m * m;
+            if (m >= lim.meet && !isFixed(p, q)) warns.push(`${p.name} · ${q.name} ${m + 1}번째 만남 (최대 ${lim.meet})`);
+        }
+    });
+    return { score, split, warns, kind };
+}
+
+/** 고정 파트너 규칙: 3게임 전에는 항상 함께, 3게임을 채우면 자동으로는 함께 넣지 않음 */
+function pairsAllowed(ids, X, fixed = [], canAdd = () => true) {
+    return X.pairs.every(({ ids:[a, b], on, full }) => {
+        const hasA = ids.includes(a), hasB = ids.includes(b);
+        if (hasA && hasB) return !full || (fixed.includes(a) && fixed.includes(b));
+        if (!on || hasA === hasB) return true;
+        const inId = hasA ? a : b, outId = hasA ? b : a;
+        return fixed.includes(inId) && !canAdd(outId); // 이미 고른 사람의 파트너가 게임중이면 따로 매칭
+    });
+}
+
+/** base에 pool에서 필요한 만큼 채운 4명을 모두 돌며 fn 호출 */
+function eachFour(base, pool, fn) {
+    const walk = (picked, from) => {
+        if (picked.length === 4) { fn(picked); return; }
+        for (let i = from; i <= pool.length - (4 - picked.length); i++) walk([...picked, pool[i]], i + 1);
+    };
+    walk(base, 0);
+}
+
+const TYPE_KIND = { doubles_m:'남복', doubles_f:'여복', mixed:'혼복' };
+
+function findBestFour(pool, X, onlyKind) {
+    let best = null;
+    eachFour([], pool, four => {
+        const kind = kindOf(four);
+        if (onlyKind && kind !== onlyKind) return;
+        if (kind === '남3·여1' && !isThreeOneOK(four)) return;
+        if (!pairsAllowed(four.map(p => p.id), X)) return;
+        const r = evalFour(four, X);
+        if (!r.split.proper) return;
+        const score = r.score + Math.random() * 4; // 비슷한 조합 사이의 무작위성
+        if (!best || score < best.score) best = { ...r, score };
+    });
+    return best;
+}
+
+/**
+ * 직접 매칭 추천: 지금 고른 사람과 함께 규칙에 맞는 게임을 만들 수 있는 인원을 유형별로 정리
+ * → [{ kind, people:[선수...] }] (people이 비면 규칙에 맞는 인원이 없는 유형)
+ */
+function recommend() {
+    const sel = S.selectedIds.map(id => S.players.find(p => p.id === id)).filter(Boolean);
+    if (!sel.length || sel.length >= 4) return [];
+    const X = matchContext(), fixed = sel.map(p => p.id);
+    const pool = getAvailable().filter(p => isHere(p) && !fixed.includes(p.id));
+    const canAdd = id => pool.some(p => p.id === id);
+    const only = TYPE_KIND[S.matchType];
+    const best = { '남복':new Map(), '여복':new Map(), '혼복':new Map(), '남3·여1':new Map(), '여3·남1':new Map() };
+    eachFour(sel, pool, four => {
+        const kind = kindOf(four);
+        if (only && kind !== only) return;
+        if (!pairsAllowed(four.map(p => p.id), X, fixed, canAdd)) return;
+        const r = evalFour(four, X, fixed);
+        if (r.warns.length) return;
+        four.slice(sel.length).forEach(p => { if (!(best[kind].get(p) <= r.score)) best[kind].set(p, r.score); });
+    });
+    const men = sel.filter(p => p.gender === '남').length, women = sel.length - men;
+    const possible = { '남복':!women, '여복':!men, '혼복':men <= 2 && women <= 2 };
+    // 남녀가 모두 더 필요한 유형은 남녀를 반씩 추천
+    const top = m => {
+        const sorted = [...m].sort((a, b) => a[1] - b[1]).map(e => e[0]);
+        const half = CONFIG.RECO_COUNT / 2, of = g => sorted.filter(p => p.gender === g);
+        const [f, mm] = [of('여'), of('남')];
+        return (f.length && mm.length ? [...f.slice(0, half), ...mm.slice(0, half)] : sorted.slice(0, CONFIG.RECO_COUNT));
+    };
+    return Object.entries(best)
+        .map(([kind, m]) => ({ kind, people:top(m) }))
+        .filter(g => g.people.length || (possible[g.kind] && (!only || only === g.kind)));
 }
 
 // ============ 고정 파트너 ============
-const PAIR_WARN_GAMES = 3; // 이 횟수 이상 같이 뛴 페어를 고정 파트너 패널에서 고르면 안내 모달
-
 function partnerOf(id) {
     const pr = S.pairs.find(x => x.includes(id));
     return pr ? pr.find(x => x !== id) : null;
@@ -609,21 +825,6 @@ function pairGames([a, b]) {
     return done + live;
 }
 
-/** 자동 매칭용: 고정 파트너가 빠짐없이 함께 있고, 같은 팀이 될 수 있는 4명인지 */
-function pairsOK(four) {
-    const ids = four.map(p => p.id);
-    if (!ids.every(id => { const pt = partnerOf(id); return !pt || ids.includes(pt); })) return false;
-    // 혼복(2:2)은 팀마다 남1·여1 → 동성 페어는 같은 팀이 될 수 없음
-    if (getGameType(four) !== '혼복') return true;
-    return !four.some(p => { const pt = four.find(q => q.id === partnerOf(p.id)); return pt && pt.gender === p.gender; });
-}
-
-/** 후보를 상위 N명으로 자를 때 잘려나간 고정 파트너를 다시 넣음 */
-function withPartners(cands, pool) {
-    const extra = cands.map(p => pool.find(q => q.id === partnerOf(p.id))).filter(Boolean);
-    return [...new Set([...cands, ...extra])];
-}
-
 function addPair() {
     if (S.selectedIds.length !== 2 || S.selectedIds.some(partnerOf)) return;
     S.pairs.push([...S.selectedIds]);
@@ -636,7 +837,18 @@ function removePair(i, evt) {
     renderAll();
 }
 
-let _pendingPair = -1;
+/** 3게임을 채운 고정 파트너를 직접 매칭으로 넣을 때의 안내 */
+function noticePairFull(pr, onAdd) {
+    const n = pairGames(pr);
+    showNotice({
+        title: '고정 파트너 안내',
+        head: pr.map(id => S.players.find(p => p.id === id)?.name).join(' · '),
+        info: n > CONFIG.PAIR_MAX ? `고정 파트너로 ${n}게임을 함께 했습니다` : `고정 파트너 ${CONFIG.PAIR_MAX}게임을 모두 채웠습니다`,
+        desc: '자동 매칭에서는 더 이상 함께 편성되지 않습니다.<br>직접 매칭으로 추가할까요?',
+        sub: { label:'취소' }, main: { label:'추가', fn:onAdd },
+    });
+}
+
 /** 고정 파트너 패널에서 페어 클릭 → 두 명을 한 번에 선택 (다시 누르면 해제) */
 function selectPair(i, confirmed) {
     const pr = S.pairs[i];
@@ -646,15 +858,8 @@ function selectPair(i, confirmed) {
     const busy = ps.find(p => p.status === 'playing' || p.status === 'late' || S.queue.some(g => g.teamA.includes(p.id) || g.teamB.includes(p.id)));
     if (busy) { toast(`${busy.name}: 게임중 · 늦참 · 대기게임 편성 중에는 선택 불가`, 'info'); return; }
     if (S.selectedIds.filter(id => !pr.includes(id)).length > 2) { toast('남은 자리가 2명보다 적습니다', 'err'); return; }
-    const n = pairGames(pr);
-    if (n >= PAIR_WARN_GAMES && !confirmed) {
-        _pendingPair = i;
-        $('#pairWarnName').textContent = ps.map(p => p.name).join(' · ');
-        $('#pairWarnInfo').textContent = `오늘 이미 ${n}게임을 같이 들어갔습니다`;
-        $('#modalPairWarn').classList.add('show');
-        return;
-    }
-    ps.filter(p => !p.selected).forEach(p => toggleSelect(p.id));
+    if (pairGames(pr) >= CONFIG.PAIR_MAX && !confirmed) { noticePairFull(pr, () => selectPair(i, true)); return; }
+    ps.filter(p => !p.selected).forEach(p => toggleSelect(p.id, true));
 }
 
 function renderPairs() {
@@ -663,473 +868,91 @@ function renderPairs() {
     if (!S.pairs.length) { list.innerHTML = '<div class="queue-empty">대기 인원에서 2명 선택 후 "파트너 고정"</div>'; return; }
     list.innerHTML = S.pairs.map((pr, i) => {
         const ps = pr.map(id => S.players.find(p => p.id === id)).filter(Boolean);
-        const n = pairGames(pr);
+        const n = pairGames(pr), full = n >= CONFIG.PAIR_MAX;
         return `<div class="pair-chip ${ps.length === 2 && ps.every(p => p.selected) ? 'selected' : ''}" onclick="selectPair(${i})" title="클릭하면 두 명을 매칭에 추가">
             <span>${ps.map(p => p.name).join(' · ')}</span>
-            <span class="pair-cnt ${n >= PAIR_WARN_GAMES ? 'warn' : ''}">${n}게임</span>
+            <span class="pair-cnt ${full ? 'warn' : ''}">${n}/${CONFIG.PAIR_MAX}${full ? ' 완료' : '게임'}</span>
             <button class="btn-icon" onclick="removePair(${i},event)" title="고정 해제"><i data-lucide="x"></i></button>
         </div>`;
     }).join('');
 }
 
-/** Fisher-Yates 셔플 */
-function shuffle(arr) {
-    const a = [...arr];
-    for (let i = a.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [a[i], a[j]] = [a[j], a[i]];
-    }
-    return a;
-}
-
-function sortPriority(arr) {
-    // 먼저 셔플해서 동일 조건 내 무작위성 보장
-    return shuffle(arr).sort((a,b) => {
-        // 1) 오래 쉰 사람 우선
-        if (b.restCount !== a.restCount) return b.restCount - a.restCount;
-        // 2) 게임 적은 사람 우선
-        if (a.gameCount !== b.gameCount) return a.gameCount - b.gameCount;
-        return 0; // 동일 조건 → 셔플 순서 유지 (무작위)
-    });
-}
-
-/**
- * 매칭 가능 인원:
- * - 코트에서 게임중인 인원 제외
- * - 대기열에 이미 있는 인원 제외
- * - late, resting 제외
- * → 순수하게 "아무것도 안 하고 있는" 대기자만
- */
+/** 게임중 · 대기 게임 편성 · 휴식 · 늦참이 아닌 대기자 */
 function getAvailable() {
-    // 대기열에 있는 인원
-    const inQueue = new Set();
-    S.queue.forEach(g => { g.teamA.forEach(id => inQueue.add(id)); g.teamB.forEach(id => inQueue.add(id)); });
-
-    // 코트에서 게임중인 인원
-    const inCourt = new Set();
-    S.courts.forEach(c => {
-        if (c.game) {
-            c.game.teamA.forEach(id => inCourt.add(id));
-            c.game.teamB.forEach(id => inCourt.add(id));
-        }
-    });
-
-    return S.players.filter(p =>
-        p.status === 'waiting' &&
-        !inQueue.has(p.id) &&
-        !inCourt.has(p.id)
-    );
+    const busy = new Set([...S.courts.map(c => c.game).filter(Boolean), ...S.queue].flatMap(g => [...g.teamA, ...g.teamB]));
+    return S.players.filter(p => p.status === 'waiting' && !busy.has(p.id));
 }
 
-/**
- * 활성 플레이어(waiting/playing/대기열) 중 최소 게임수
- * late/resting 제외하여 공정한 기준
- */
-function getMinGameCount() {
-    const active = S.players.filter(p => p.status === 'waiting' || p.status === 'playing');
-    if (active.length === 0) return 0;
-    return Math.min(...active.map(p => p.gameCount));
+// ---- 셔틀콕 미체크 안내 ----
+let _absentSeen = ''; // 이미 안내한 미도착 명단. 명단이 바뀌면 다시 안내
+function noticeAbsent(absent) {
+    const list = $('#arriveList'), btn = $('#btnArriveMatch');
+    $('#arriveCount').textContent = `셔틀콕 미체크 ${absent.length}명은 매칭에서 빠집니다`;
+    list.innerHTML = absent.map(p => `<button class="arrive-chip" data-id="${p.id}">${p.name}</button>`).join('');
+    const picked = () => [...list.querySelectorAll('.active')].map(e => S.players.find(p => p.id === e.dataset.id)).filter(Boolean);
+    const label = () => { const n = picked().length; btn.textContent = n ? `${n}명 도착 처리 후 매칭` : '이대로 매칭'; };
+    list.querySelectorAll('.arrive-chip').forEach(e => e.onclick = () => { e.classList.toggle('active'); label(); });
+    label();
+    btn.onclick = () => {
+        picked().forEach(p => arrive(p, 'notice'));
+        _absentSeen = absentKey(absentPlayers());
+        closeModal('modalArrive'); renderAll(); autoMatch();
+    };
+    $('#modalArrive').classList.add('show');
 }
+const absentPlayers = () => S.players.filter(p => p.status === 'waiting' && !isHere(p));
+const absentKey = ps => ps.map(p => p.id).sort().join(',');
 
-/**
- * 매칭에 참여하지 않은 대기자 중 최대 restCount 확인
- * 8게임 이상 쉰 사람이 있으면 urgentPlayers 반환
- */
-function getUrgentPlayers(pool) {
-    return pool.filter(p => p.restCount >= CONFIG.MAX_REST);
-}
+/** 자동 매칭. force: 대기 게임 안내에서 '그래도 추가'를 누른 경우 */
+function autoMatch(force = false) {
+    const absent = absentPlayers();
+    if (absent.length && absentKey(absent) !== _absentSeen) { noticeAbsent(absent); return; }
 
-// 게임수 균등: 강제 차단 대신 scoreCombo의 gameCountPenalty로 자연 조절
-// filterByGameCount 제거 → 풀에서 빼지 않아 매칭 끊김 방지
-
-/** 대기중인 사람만 */
-function getWaitingOnly() {
-    const inQueue = new Set();
-    S.queue.forEach(g => { g.teamA.forEach(id => inQueue.add(id)); g.teamB.forEach(id => inQueue.add(id)); });
-
-    return S.players.filter(p => p.status === 'waiting' && !inQueue.has(p.id));
-}
-
-/**
- * 파트너 히스토리: 두 사람이 같은 게임에 몇 번 있었는지
- */
-function pairCount(id1, id2) {
-    let count = 0;
-    for (const key of S.matchHistory) {
-        const ids = key.split(',');
-        if (ids.includes(id1) && ids.includes(id2)) count++;
-    }
-    return count;
-}
-
-/**
- * 4명 조합의 "신선도" 점수 (낮을수록 새로운 조합)
- */
-function comboFreshness(four) {
-    let total = 0;
-    for (let i = 0; i < four.length; i++) {
-        for (let j = i+1; j < four.length; j++) {
-            total += pairCount(four[i].id, four[j].id);
-        }
-    }
-    return total;
-}
-
-function isNewCombo(ids) {
-    return !S.matchHistory.includes(matchKey(ids));
-}
-
-/**
- * 최근 N게임 이내에 같은 4인 조합이 있었는지 체크
- * 있으면 몇 게임 전인지 반환 (없으면 -1)
- */
-function recentRepeatDistance(four) {
-    const key = matchKey(four.map(p => p.id));
-    const recent = S.matchHistory.slice(-CONFIG.MIN_NO_REPEAT);
-    for (let i = recent.length - 1; i >= 0; i--) {
-        if (recent[i] === key) return recent.length - i; // 1 = 직전, 2 = 2게임전...
-    }
-    return -1;
-}
-
-
-
-/**
- * 동적 혼복 패널티 계산
- * 남녀 인원 비율 + 최근 게임 타입 비율을 종합 판단
- * 
- * 원리:
- * - 남녀 균등(1:1) → 혼복 패널티 높음 (남복/여복 위주)
- * - 남녀 불균형(예: 12:8) → 혼복 패널티 낮아짐 (소수 성별 기회 보장)
- * - 최근 혼복 비율이 목표 초과 → 패널티 추가 상승
- * - 최근 혼복 비율이 목표 미만 → 패널티 추가 감소
- */
-function getDynamicMixedPenalty() {
-    // 1) 현재 가용 인원의 남녀 비율 파악
-    const available = getAvailable();
-    const mCount = available.filter(p => p.gender === '남').length;
-    const fCount = available.filter(p => p.gender === '여').length;
-    const total = mCount + fCount;
-
-    if (total < 4) return CONFIG.MIXED_PENALTY_BASE;
-
-    // 남녀 균형도: 0(완전 균등) ~ 1(한쪽만)
-    const genderImbalance = Math.abs(mCount - fCount) / total;
-    // 소수 성별이 4명 미만이면 남복/여복 자체가 불가
-    const minGender = Math.min(mCount, fCount);
-
-    // 2) 남녀 비율 기반 기본 패널티 결정
-    let basePenalty;
-    if (minGender < 4) {
-        // 소수 성별 4명 미만 → 혼복 필수 (패널티 없음)
-        basePenalty = 0;
-    } else if (genderImbalance > 0.4) {
-        // 심한 불균형 (예: 14:6) → 혼복 패널티 매우 낮게
-        basePenalty = CONFIG.MIXED_PENALTY_BASE * 0.2;
-    } else if (genderImbalance > 0.2) {
-        // 약간 불균형 (예: 12:8) → 혼복 패널티 낮게
-        basePenalty = CONFIG.MIXED_PENALTY_BASE * 0.5;
-    } else {
-        // 균등 (예: 10:10) → 혼복 패널티 높게 (남복/여복 위주)
-        basePenalty = CONFIG.MIXED_PENALTY_BASE;
-    }
-
-    // 3) 최근 게임 타입 비율로 보정
-    const history = S.gameTypeHistory || [];
-    if (history.length >= 3) {
-        const recent = history.slice(-10);
-        const mixedRatio = recent.filter(t => t === '혼복').length / recent.length;
-        const targetRatio = CONFIG.MIXED_TARGET_RATIO;
-
-        if (mixedRatio < targetRatio * 0.3) {
-            basePenalty *= 0;     // 혼복 너무 적음 → 패널티 제거
-        } else if (mixedRatio < targetRatio) {
-            basePenalty *= 0.5;   // 목표 미만 → 절반
-        } else if (mixedRatio > targetRatio * 2) {
-            basePenalty *= 2;     // 목표 초과 → 2배
-        }
-        // 목표 근처면 basePenalty 그대로
-    }
-
-    return basePenalty;
-}
-
-/**
- * 점수 계산: 낮을수록 좋은 매칭
- * 랜덤 노이즈를 추가해 동일 점수 조합 간 무작위성 보장
- */
-function scoreCombo(four) {
-    // 고정 파트너가 갈리는 조합은 자동 매칭 후보에서 제외
-    if (!pairsOK(four)) return Infinity;
-
-    // (0) 최근 N게임 이내 동일 4인 조합 → 매우 큰 패널티
-    const repeatDist = recentRepeatDistance(four);
-    let repeatPenalty = 0;
-    if (repeatDist > 0) {
-        repeatPenalty = Math.max(500, 10000 - repeatDist * 1500);
-    }
-
-    // (1) 모든 후보가 순수 대기자이므로 playing 패널티 불필요
-    const playingPenalty = 0;
-
-    // (2) 급수 차이: 차이가 작을수록 좋음 (매칭 규칙에 따라 가중치 분기)
-    const lvls = four.map(p => CONFIG.LV[p.level] || 3);
-    const lvSpread = Math.max(...lvls) - Math.min(...lvls);
-    let tierScore;
-    const rule = S.matchRule || 'balance';
-    if (rule === 'same') {
-        // 같은 급수 우선: 급수 차이에 매우 큰 가중치 (동일 급수끼리 강하게 유도)
-        // 단, 하드 필터가 아니라 점수라서 인원이 부족하면 자연스럽게 완화됨
-        tierScore = lvSpread * 120;
-    } else if (rule === 'similar') {
-        // 비슷한 급수: 최대 1단계 차이까지는 허용, 그 이상은 강한 패널티
-        tierScore = lvSpread * 60;
-        if (lvSpread > 1) tierScore += (lvSpread - 1) * 800;
-    } else {
-        // 밸런스(기존): 급수 차이 1당 12점
-        tierScore = lvSpread * 12;
-    }
-
-    // (3) 혼복 동적 패널티: 최근 비율에 따라 자동 조절
-    const mCount = four.filter(p => p.gender === '남').length;
-    const fCount = four.filter(p => p.gender === '여').length;
-    const mixedPenalty = (mCount === 2 && fCount === 2) ? getDynamicMixedPenalty() : 0;
-
-    // (4) urgent 보너스 (오래 쉰 사람 포함 시 강력 감점)
-    //     restCount가 MAX_REST 이상이면 반드시 우선 배정
-    const urgentInFour = four.filter(p => p.restCount >= CONFIG.MAX_REST);
-    const urgentScore = -urgentInFour.length * 100;
-    //     추가: 쉰 횟수에 비례한 보너스 (많이 쉴수록 우선)
-    const restBonus = -four.reduce((sum, p) => sum + p.restCount * 3, 0);
-
-    // (5) 신선도 (같이 한 적 적은 조합 우선)
-    const freshness = comboFreshness(four);
-
-    // (6) 게임수 균등: 게임 많이 한 사람 포함하면 패널티
-    const minGC = getMinGameCount();
-    const gameCountPenalty = four.reduce((sum, p) => {
-        const diff = p.gameCount - minGC;
-        return sum + diff * 20; // 1게임 차이당 20점
-    }, 0);
-
-    // (7) 랜덤 노이즈: 동일 점수 조합 간 무작위 선택 (0~8)
-    const noise = Math.random() * 8;
-
-    return repeatPenalty + playingPenalty + tierScore + mixedPenalty
-         + freshness * 5 + urgentScore + restBonus + gameCountPenalty + noise;
-}
-
-/**
- * 풀에서 최적의 4명 찾기
- * 강제 포함 선수가 있으면 반드시 포함시킨 상태에서 나머지를 찾음
- */
-function findBestFour(pool, forcedPlayers) {
-    if (pool.length < 4) return null;
-
-    // 강제 포함 선수가 있으면 해당 선수 고정 + 나머지에서 보충
-    if (forcedPlayers && forcedPlayers.length > 0) {
-        return findBestFourWithForced(pool, forcedPlayers);
-    }
-
-    const sorted = sortPriority(pool); // 이미 셔플 포함
-    const candidates = withPartners(sorted.slice(0, Math.min(sorted.length, 16)), pool);
-
-    let bestCombo = null;
-    let bestScore = Infinity;
-
-    const len = candidates.length;
-    for (let a = 0; a < len - 3; a++) {
-        for (let b = a+1; b < len - 2; b++) {
-            for (let c = b+1; c < len - 1; c++) {
-                for (let d = c+1; d < len; d++) {
-                    const four = [candidates[a], candidates[b], candidates[c], candidates[d]];
-
-                    if (!isValidGender(four)) continue;
-
-                    const score = scoreCombo(four);
-                    if (score < bestScore) {
-                        bestScore = score;
-                        bestCombo = four;
-                    }
-                }
-            }
-        }
-    }
-
-    return bestCombo;
-}
-
-/**
- * 강제 포함 선수(urgent)를 반드시 넣고 나머지를 최적으로 채움
- * forced: 1~3명, 나머지를 pool에서 보충
- */
-function findBestFourWithForced(pool, forced) {
-    const forcedIds = new Set(forced.map(p => p.id));
-    const rest = pool.filter(p => !forcedIds.has(p.id));
-    const need = 4 - forced.length; // 몇 명 더 필요한지
-
-    if (rest.length < need) return null;
-
-    const sorted = sortPriority(rest);
-    // 강제 포함 선수의 고정 파트너도 후보에 들어오도록 forced까지 넣어 보충한 뒤 forced는 다시 뺌
-    const candidates = withPartners([...forced, ...sorted.slice(0, Math.min(sorted.length, 14))], rest).filter(p => !forcedIds.has(p.id));
-
-    let bestCombo = null;
-    let bestScore = Infinity;
-
-    if (need === 3) {
-        for (let a = 0; a < candidates.length - 2; a++) {
-            for (let b = a+1; b < candidates.length - 1; b++) {
-                for (let c = b+1; c < candidates.length; c++) {
-                    const four = [...forced, candidates[a], candidates[b], candidates[c]];
-                    if (!isValidGender(four)) continue;
-                    const score = scoreCombo(four);
-                    if (score < bestScore) { bestScore = score; bestCombo = four; }
-                }
-            }
-        }
-    } else if (need === 2) {
-        for (let a = 0; a < candidates.length - 1; a++) {
-            for (let b = a+1; b < candidates.length; b++) {
-                const four = [...forced, candidates[a], candidates[b]];
-                if (!isValidGender(four)) continue;
-                const score = scoreCombo(four);
-                if (score < bestScore) { bestScore = score; bestCombo = four; }
-            }
-        }
-    } else if (need === 1) {
-        for (let a = 0; a < candidates.length; a++) {
-            const four = [...forced, candidates[a]];
-            if (!isValidGender(four)) continue;
-            const score = scoreCombo(four);
-            if (score < bestScore) { bestScore = score; bestCombo = four; }
-        }
-    } else {
-        // need === 0, forced가 4명
-        if (isValidGender(forced)) return forced;
-        return null;
-    }
-
-    return bestCombo;
-}
-
-/**
- * 자동매칭: 전체 풀에서 scoreCombo 점수 기반 최적 매칭
- * 동적 혼복 패널티가 비율을 자동 조절
- */
-function autoMatch() {
-    const type = S.matchType;
-
-    if (type === 'manual') {
-        toast('수동 모드에서는 인원을 직접 선택하세요', 'info');
-        return;
-    }
-
-    // 자동 매칭 대기열 제한 (수동은 제한 없음)
-    if (S.queue.length >= CONFIG.MAX_QUEUE) {
-        toast(`대기열 ${CONFIG.MAX_QUEUE}게임 초과! 추가는 수동 매칭으로`, 'info');
-        return;
-    }
-
-    let pool = getAvailable();
-
-    // 성별 필터 (남복/여복/혼복 모드)
-    if (type === 'doubles_m') {
-        pool = pool.filter(p => p.gender === '남');
-    } else if (type === 'doubles_f') {
-        pool = pool.filter(p => p.gender === '여');
-    }
-
+    const kind = TYPE_KIND[S.matchType];
+    const pool = getAvailable().filter(isHere);
+    const men = pool.filter(p => p.gender === '남').length, women = pool.length - men;
     if (pool.length < 4) {
-        toast('매칭 가능 인원 4명 이상 필요', 'err'); return;
+        showNotice({ title:'매칭할 인원이 부족합니다', head:`기다리는 사람 ${pool.length}명`, desc:'4명이 필요합니다. 게임이 끝난 뒤 다시 눌러 주세요.', main:{ label:'확인' } });
+        return;
+    }
+    if (kind === '남복' && men < 4) { toast('대기중인 남자 4명 이상 필요', 'err'); return; }
+    if (kind === '여복' && women < 4) { toast('대기중인 여자 4명 이상 필요', 'err'); return; }
+    if (kind === '혼복' && (men < 2 || women < 2)) { toast('남녀 각 2명 이상 필요', 'err'); return; }
+
+    const X = matchContext();
+    const emptyCourts = S.courts.filter(c => !c.game).length;
+    if (!force && S.queue.length >= emptyCourts + X.lim.queue) {
+        const sub = { label:'그래도 추가', fn:() => autoMatch(true) };
+        if (!X.lim.queue && !S.queue.length) showNotice({
+            title:'지금은 대기 게임을 짜지 않는 게 좋습니다', head:`기다리는 사람이 ${pool.length}명뿐입니다`,
+            desc:'미리 짜면 같은 사람끼리 계속 묶일 수 있습니다.<br>게임이 끝난 뒤 누르면 방금 끝난 4명까지 섞어서 매칭합니다.',
+            sub, main:{ label:'끝나면 짜기' },
+        });
+        else showNotice({
+            title:'대기 게임이 이미 있습니다', head:`대기 ${S.queue.length}개 / 권장 ${emptyCourts + X.lim.queue}개`,
+            desc:'대기 게임을 더 짜면 고를 수 있는 사람이 줄어듭니다.<br>대기 게임이 시작된 뒤 다시 눌러 주세요.',
+            sub, main:{ label:'나중에 짜기' },
+        });
+        return;
     }
 
-    if (type === 'mixed') {
-        const m = pool.filter(p => p.gender === '남').length;
-        const f = pool.filter(p => p.gender === '여').length;
-        if (m < 2 || f < 2) { toast('남녀 각 2명 이상 필요', 'err'); return; }
-    }
-
-    let four = null;
-
-    if (type === 'auto') {
-        // 8게임 이상 쉰 사람이 있으면 강제 포함
-        const urgentList = pool.filter(p => p.restCount >= CONFIG.MAX_REST);
-        if (urgentList.length > 0) {
-            // urgent 최대 3명까지 강제 (4명이면 그대로)
-            const forced = urgentList.slice(0, Math.min(urgentList.length, 3));
-            four = findBestFour(pool, forced);
-            // 강제 포함 실패 시 (성별 문제 등) 일반 매칭 시도
-            if (!four) four = findBestFour(pool);
-        } else {
-            four = findBestFour(pool);
-        }
-    } else if (type === 'mixed') {
-        four = pickMixed(pool);
-    } else {
-        four = findBestFour(pool);
-    }
-
-    if (!four) { toast('조건에 맞는 매칭이 없습니다', 'err'); return; }
-
-    const gameType = getGameType(four);
-
-    // 게임 타입 히스토리 추적
-    if (!S.gameTypeHistory) S.gameTypeHistory = [];
-    S.gameTypeHistory.push(gameType);
-
-
-    const split = bestSplit(four);
-    const allIds = four.map(p => p.id);
-    S.matchHistory.push(matchKey(allIds));
-    S.matchCounter++;
-
-    // 게임중인 선수 포함 여부 알림
-    const playingNames = four.filter(p => p.status === 'playing').map(p => p.name);
-    if (playingNames.length > 0) {
-        toast(`연속게임: ${playingNames.join(',')} (현재 게임 끝나면 시작)`, 'info');
-    }
-
-    addToQueue(split.teamA.map(p=>p.id), split.teamB.map(p=>p.id), gameType);
-}
-
-function pickMixed(pool) {
-    const males = pool.filter(p => p.gender === '남');
-    const females = pool.filter(p => p.gender === '여');
-    if (males.length < 2 || females.length < 2) return null;
-
-    const cands = withPartners([...sortPriority(males).slice(0, 6), ...sortPriority(females).slice(0, 6)], pool);
-    const mPool = cands.filter(p => p.gender === '남');
-    const fPool = cands.filter(p => p.gender === '여');
-
-    let bestCombo = null, bestScore = Infinity;
-    for (let m1 = 0; m1 < mPool.length; m1++) {
-        for (let m2 = m1+1; m2 < mPool.length; m2++) {
-            for (let f1 = 0; f1 < fPool.length; f1++) {
-                for (let f2 = f1+1; f2 < fPool.length; f2++) {
-                    const four = [mPool[m1], mPool[m2], fPool[f1], fPool[f2]];
-                    const score = scoreCombo(four);
-                    if (score < bestScore) { bestScore = score; bestCombo = four; }
-                }
-            }
-        }
-    }
-    return bestCombo;
+    const best = findBestFour(pool, X, kind);
+    if (!best) { toast('조건에 맞는 매칭이 없습니다', 'err'); return; }
+    addToQueue(best.split);
 }
 
 function manualMatch() {
     if (S.selectedIds.length !== 4) { toast('4명을 선택해주세요', 'err'); return; }
     const players = S.selectedIds.map(id => S.players.find(p => p.id === id)).filter(Boolean);
-    const split = bestSplit(players);
-    const allIds = players.map(p => p.id);
-    S.matchHistory.push(matchKey(allIds));
-    S.matchCounter++;
-    addToQueue(split.teamA.map(p=>p.id), split.teamB.map(p=>p.id), getGameType(players));
-    clearSelection();
+    players.forEach(p => arrive(p, 'manual')); // 직접 넣은 사람은 와 있는 사람
+    addToQueue(bestSplit(players, matchContext()));
 }
 
-function addToQueue(teamA, teamB, type) {
-    S.queue.push({ id:genId('game'), teamA, teamB, type });
+function addToQueue({ teamA, teamB }) {
+    const four = [...teamA, ...teamB], type = getGameType(four);
+    S.queue.push({ id:genId('game'), teamA:teamA.map(p => p.id), teamB:teamB.map(p => p.id), type });
+    four.forEach(p => { p.selected = false; });
+    S.selectedIds = S.selectedIds.filter(id => !four.some(p => p.id === id));
     renderAll(); toast(`${type} 대기열 추가`, 'ok');
 }
 
@@ -1234,7 +1057,9 @@ function showPlayerGames(name, idx) {
     $('#modalPlayerGames').classList.add('show');
 }
 
+let _reco = []; // 직접 매칭 추천 (목록과 매칭 패널이 함께 사용)
 function renderPlayers() {
+    _reco = recommend();
     const list = $('#playerList');
     const search = ($('#searchPlayer')?.value||'').toLowerCase();
     const filter = $('.chip.active')?.dataset.filter || 'all';
@@ -1270,17 +1095,19 @@ function renderPlayers() {
         list.innerHTML = header + header.replace('pr-header', 'pr-header pr-header-dup') + arr.map(p => {
             const genderCls = p.gender === '남' ? 'male' : 'female';
             const isQueued = queuedIds.has(p.id) && p.status === 'waiting';
-            const restVal = (p.status === 'waiting' || p.status === 'playing') ? p.restCount : '-';
+            const restVal = (p.status === 'waiting' || p.status === 'playing') && isHere(p) ? p.restCount : '-';
             const restCls = (p.restCount >= CONFIG.MAX_REST && p.status === 'waiting') ? 'urgent' : '';
             const typeClsMap = { '남복':'male', '여복':'female', '혼복':'mixed', '혼합':'special' };
+            const recoKinds = _reco.filter(g => g.people.includes(p)).map(g => g.kind);
             const lastTypes = getLastGameTypes(p.name, Infinity);
             return `
-            <div class="pr ${p.selected?'selected':''} ${p.status} ${isQueued?'queued':''} gender-${genderCls}" onclick="toggleSelect('${p.id}')">
+            <div class="pr ${p.selected?'selected':''} ${recoKinds.length?'reco':''} ${p.status} ${isQueued?'queued':''} gender-${genderCls}" onclick="toggleSelect('${p.id}')">
                 <span class="pr-main">
                     <span class="pr-name-wrap">
                         <span class="pr-name">${p.name}</span>
                         ${partnerOf(p.id) ? `<i data-lucide="link" class="pr-pair" title="고정 파트너: ${S.players.find(x => x.id === partnerOf(p.id))?.name || ''}"></i>` : ''}
                     </span>
+                    ${recoKinds.length ? `<span class="pr-reco"><b>추천</b>${[...new Set(recoKinds.map(k => k.includes('3') ? '3:1' : k))].map(k => `<span class="reco-kind ${KIND_CLS[k]}">${k}</span>`).join('')}</span>` : ''}
                     <span class="pr-lv lv-${p.level}">${p.level}</span>
                     <span class="pr-gender ${genderCls}">${p.gender}</span>
                     <input type="checkbox" class="pr-shuttle" ${p.shuttle?'checked':''} onclick="event.stopPropagation();toggleShuttle('${p.id}',event)" title="셔틀콕 제출">
@@ -1301,46 +1128,69 @@ function renderPlayers() {
     $('#waitingCount').textContent = S.players.filter(p => p.status === 'waiting').length;
 }
 
+const KIND_CLS = { '남복':'k-m', '여복':'k-f', '혼복':'k-mix', '남3·여1':'k-sp', '여3·남1':'k-sp', '3:1':'k-sp' };
+
 function renderPreview() {
     const area = $('#previewArea');
-    const count = S.selectedIds.length;
+    const players = S.selectedIds.map(id => S.players.find(p => p.id === id)).filter(Boolean);
+    const count = players.length;
     renderPairs(); // 선택 상태·같이 뛴 횟수가 바뀌는 시점이 미리보기와 같음
+    renderRuleInfo();
+    $('.panel-match').classList.toggle('selecting', count > 0); // 낮은 화면에서 추천 공간 확보용
 
     if (count === 0) {
-        area.innerHTML = `<div class="preview-empty"><p>대기 인원에서 4명 선택 또는<br>자동 매칭을 사용하세요</p></div>`;
+        area.innerHTML = `<div class="preview-empty"><p>대기 인원에서 한 명을 고르면 함께 칠 인원을 추천합니다<br>자동 매칭은 위 버튼을 사용하세요</p></div>`;
         return;
     }
     if (count === 4) {
-        const players = S.selectedIds.map(id => S.players.find(p => p.id === id)).filter(Boolean);
-        const genderWarning = !isValidGender(players);
-        const split = bestSplit(players);
-        const type = getGameType(players);
-        const sA = split.teamA.reduce((s,p)=>s+lvVal(p.level),0);
-        const sB = split.teamB.reduce((s,p)=>s+lvVal(p.level),0);
+        const { split, warns, kind } = evalFour(players, matchContext());
+        const team = (label, t, sum) => `
+                <div class="preview-team">
+                    <div class="preview-team-label">${label} (${sum})</div>
+                    ${t.map(p=>`<div class="team-player"><span class="pr-lv lv-${p.level}">${p.level}</span>${p.name}</div>`).join('')}
+                </div>`;
         area.innerHTML = `
-        <div class="preview-game" ${genderWarning ? 'style="border-color:var(--amber)"' : ''}>
+        <div class="preview-game">
             <span class="preview-label">다음 게임 미리보기</span>
-            <span class="preview-type">${type}</span>
-            ${genderWarning ? '<div style="color:var(--amber);font-size:.7rem;font-weight:600;margin-bottom:6px">3:1 성비 - 수동 매칭만 가능</div>' : ''}
+            <span class="preview-type">${kind}</span>
             <div class="preview-teams">
-                <div class="preview-team">
-                    <div class="preview-team-label">TEAM A (${sA})</div>
-                    ${split.teamA.map(p=>`<div class="team-player"><span class="lv lv-${p.level}"></span>${p.name} <span style="color:var(--txt3);font-size:.68rem">${p.level}</span></div>`).join('')}
-                </div>
+                ${team('TEAM A', split.teamA, split.sumA)}
                 <div class="preview-vs">VS</div>
-                <div class="preview-team">
-                    <div class="preview-team-label">TEAM B (${sB})</div>
-                    ${split.teamB.map(p=>`<div class="team-player"><span class="lv lv-${p.level}"></span>${p.name} <span style="color:var(--txt3);font-size:.68rem">${p.level}</span></div>`).join('')}
-                </div>
+                ${team('TEAM B', split.teamB, split.sumB)}
+            </div>
+            <div class="preview-check ${warns.length ? 'warn' : ''}">
+                <i data-lucide="${warns.length ? 'alert-triangle' : 'check'}"></i>
+                <div>${warns.length ? warns.map(w => `<div>${w}</div>`).join('') : '매칭 규칙에 맞는 조합입니다'}</div>
             </div>
             <div class="preview-actions">
                 <button class="btn btn-ghost-sm" onclick="clearSelection()">취소</button>
                 <button class="btn btn-primary-sm" onclick="manualMatch()">대기열 추가</button>
             </div>
         </div>`;
-    } else {
-        area.innerHTML = `<div class="preview-selecting"><span class="count">${count} / 4</span><p style="font-size:.78rem;color:var(--txt2)">${4-count}명 더 선택하세요</p>${count === 2 && !S.selectedIds.some(partnerOf) ? '<button class="btn btn-ghost-sm" style="margin-top:6px" onclick="addPair()"><i data-lucide="link"></i>파트너 고정</button>' : ''}</div>`;
+        return;
     }
+    const chip = (p, cls) => `<button class="reco-chip ${p.gender === '남' ? 'male' : 'female'} ${cls}" onclick="toggleSelect('${p.id}')" title="${cls ? '선택 해제' : `${p.gameCount}게임 · ${p.restCount}쉼`}"><span class="pr-lv lv-${p.level}">${p.level}</span>${p.name}${cls ? '<i data-lucide="x"></i>' : ''}</button>`;
+    area.innerHTML = `
+        <div class="reco-box">
+            <div class="reco-head">
+                <span class="count">${count} / 4</span>
+                <span class="reco-guide">${4 - count}명 더 선택하세요</span>
+                ${count === 2 && !S.selectedIds.some(partnerOf) ? '<button class="btn btn-ghost-sm" onclick="addPair()"><i data-lucide="link"></i>파트너 고정</button>' : ''}
+            </div>
+            <div class="reco-chips">${players.map(p => chip(p, 'picked')).join('')}</div>
+            <div class="reco-rows">${_reco.map(g => `
+                <div class="reco-row">
+                    <span class="reco-kind ${KIND_CLS[g.kind]}">${g.kind}</span>
+                    <div class="reco-chips">${g.people.length ? g.people.map(p => chip(p, '')).join('') : '<span class="reco-none">규칙에 맞는 인원이 없습니다</span>'}</div>
+                </div>`).join('')}
+            </div>
+        </div>`;
+}
+
+/** 지금 인원에 적용되는 기준 표시 */
+function renderRuleInfo() {
+    const { active, lim } = matchContext();
+    $('#ruleInfo').innerHTML = `참석 <b>${active.length}명</b> 기준: 같은 상대 <b>${lim.meet}번</b> · 여자 혼복 <b>${lim.mixed}게임</b> · 대기 게임 <b>${lim.queue}개</b>`;
 }
 
 function renderQueue() {
@@ -1551,52 +1401,25 @@ function togglePlayerPanel() {
     btn.innerHTML = panel.classList.contains('collapsed') ? '<i data-lucide="menu"></i>' : '<i data-lucide="x"></i>';
 }
 
-// ============ 매칭 규칙 선택 (추가 기능) ============
-const RULE_LABELS = { balance:'밸런스', same:'같은 급수', similar:'비슷한 급수' };
-const RULE_NOTES = {
-    balance: '급수 차이 최소 · 남복/여복 우선 · 여자A는 남B~D와 3:1 허용 · 게임수 균등 · {N}게임 쉬면 강제배정',
-    same: '같은 급수끼리 우선 매칭(비슷한 실력 집중) · 남복/여복 우선 · 게임수 균등 · {N}게임 쉬면 강제배정',
-    similar: '최대 1단계 차이까지 비슷한 급수끼리 매칭 · 남복/여복 우선 · 게임수 균등 · {N}게임 쉬면 강제배정',
-};
-
-function updateRulesNote() {
-    const note = $('#rulesNote');
-    if (!note) return;
-    const txt = (RULE_NOTES[S.matchRule] || RULE_NOTES.balance).replace('{N}', CONFIG.MAX_REST);
-    note.innerHTML = `<strong>매칭 규칙:</strong> ${txt}`;
-}
-
-function setMatchRule(rule) {
-    if (!RULE_LABELS[rule]) return;
-    S.matchRule = rule;
-    $$('.rule-tab').forEach(b => b.classList.toggle('active', b.dataset.rule === rule));
-    updateRulesNote();
-    renderPreview();
-    saveState();
-    toast(`매칭 규칙: ${RULE_LABELS[rule]}`, 'info');
-}
-
+// ============ 우선 투입 기준 ============
 function setRestThreshold(val) {
     const n = parseInt(val, 10);
     if (isNaN(n)) return;
     CONFIG.MAX_REST = n;
     const el = $('#restThresholdVal');
     if (el) el.textContent = n + '게임';
-    updateRulesNote();
-    renderPlayers(); // 쉼 강조(urgent) 표시 갱신
+    renderPlayers(); renderPreview(); // 쉼 강조(urgent) 표시와 추천 갱신
     saveState();
 }
 
-/** 저장된 규칙/임계값을 UI에 반영 */
+/** 저장된 임계값을 UI에 반영 */
 function applyRuleUI() {
-    $$('.rule-tab').forEach(b => b.classList.toggle('active', b.dataset.rule === (S.matchRule || 'balance')));
     const slider = $('#restThreshold');
     if (slider) {
         slider.value = CONFIG.MAX_REST;
         const el = $('#restThresholdVal');
         if (el) el.textContent = CONFIG.MAX_REST + '게임';
     }
-    updateRulesNote();
 }
 
 // ============ 자동 저장 / 복원 (추가 기능: localStorage) ============
@@ -1615,13 +1438,9 @@ function saveState() {
             courts: S.courts,        // court.game.startTime(절대 ms) 포함 → 복원 시 경과시간 재계산
             queue: S.queue,
             pairs: S.pairs,
-            matchHistory: S.matchHistory,
-            gameTypeHistory: S.gameTypeHistory,
-            matchCounter: S.matchCounter,
             gameLog: S.gameLog,
-            matchRule: S.matchRule,
             _cid: S._cid, _pid: S._pid, _gid: S._gid,
-            maxRest: CONFIG.MAX_REST,
+            restLimit: CONFIG.MAX_REST,
             attExported: _attendanceExported,
             exportedGameNums: [..._exportedGameNums],
         };
@@ -1638,13 +1457,9 @@ function applyStateData(data) {
     S.courts = Array.isArray(data.courts) ? data.courts : [];
     S.queue = Array.isArray(data.queue) ? data.queue : [];
     S.pairs = Array.isArray(data.pairs) ? data.pairs : [];
-    S.matchHistory = Array.isArray(data.matchHistory) ? data.matchHistory : [];
-    S.gameTypeHistory = Array.isArray(data.gameTypeHistory) ? data.gameTypeHistory : [];
-    S.matchCounter = data.matchCounter || 0;
     S.gameLog = Array.isArray(data.gameLog) ? data.gameLog : [];
-    S.matchRule = RULE_LABELS[data.matchRule] ? data.matchRule : 'balance';
     S._cid = data._cid || 0; S._pid = data._pid || 0; S._gid = data._gid || 0;
-    if (typeof data.maxRest === 'number') CONFIG.MAX_REST = data.maxRest;
+    if (typeof data.restLimit === 'number') CONFIG.MAX_REST = data.restLimit;
     _attendanceExported = !!data.attExported;
     _exportedGameNums = new Set(Array.isArray(data.exportedGameNums) ? data.exportedGameNums : []);
     return S.courts.length > 0 || S.players.length > 0;
@@ -1872,10 +1687,9 @@ function initEvents() {
     $('#btnConfirmAdd').onclick = addManual;
     $('#inpName').onkeydown = e => { if (e.key==='Enter') addManual(); };
     $('#btnConfirmSave').onclick = confirmSave;
-    $('#btnAutoMatch').onclick = autoMatch;
+    $('#btnAutoMatch').onclick = () => autoMatch();
 
-    // 매칭 규칙 선택 + 강제배정 임계값 (추가 기능)
-    $$('.rule-tab').forEach(btn => btn.onclick = () => setMatchRule(btn.dataset.rule));
+    // 우선 투입 임계값
     const restSlider = $('#restThreshold');
     if (restSlider) restSlider.oninput = e => setRestThreshold(e.target.value);
 
@@ -1895,8 +1709,9 @@ function initEvents() {
         if (btn.dataset.type === 'manual') {
             $('#btnAutoMatch').onclick = manualMatch;
         } else {
-            $('#btnAutoMatch').onclick = autoMatch;
+            $('#btnAutoMatch').onclick = () => autoMatch();
         }
+        renderPlayers(); renderPreview(); // 유형에 맞춰 추천 갱신
     });
 
     $$('.chip').forEach(c => c.onclick = () => {

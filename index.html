@@ -7,7 +7,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+KR:wght@300;400;500;600;700;800;900&family=Outfit:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="styles.css?v=23">
+    <link rel="stylesheet" href="styles.css?v=24">
 
     <!-- PWA -->
     <link rel="manifest" href="manifest.json">
@@ -103,21 +103,17 @@
                     <button class="type-tab" data-type="manual">수동</button>
                 </div>
             </div>
-            <!-- 매칭 규칙 선택 (추가 기능) -->
+            <!-- 지금 인원에 적용되는 매칭 기준 -->
             <div class="rule-selector">
-                <div class="rule-tabs">
-                    <button class="rule-tab active" data-rule="balance"><i data-lucide="scale"></i>밸런스</button>
-                    <button class="rule-tab" data-rule="same"><i data-lucide="target"></i>같은 급수</button>
-                    <button class="rule-tab" data-rule="similar"><i data-lucide="bar-chart-2"></i>비슷한 급수</button>
-                </div>
-                <div class="rule-rest-ctrl" title="이 게임 수 이상 쉰 사람은 다음 매칭에 강제로 포함됩니다">
-                    <label>강제배정</label>
-                    <input type="range" id="restThreshold" min="3" max="15" step="1" value="8">
-                    <span id="restThresholdVal">8게임</span>
+                <div class="rule-info" id="ruleInfo"></div>
+                <div class="rule-rest-ctrl" title="이 게임 수만큼 쉰 사람을 다음 매칭에 먼저 넣습니다">
+                    <label for="restThreshold">우선 투입</label>
+                    <input type="range" id="restThreshold" min="3" max="15" step="1" value="6">
+                    <span id="restThresholdVal">6게임</span>
                 </div>
             </div>
             <div class="preview-area" id="previewArea">
-                <div class="preview-empty"><p>대기 인원에서 4명 선택 또는<br>자동 매칭을 사용하세요</p></div>
+                <div class="preview-empty"><p>대기 인원에서 한 명을 고르면 함께 칠 인원을 추천합니다<br>자동 매칭은 위 버튼을 사용하세요</p></div>
             </div>
             <div class="queue-area">
                 <div class="queue-head"><span><i data-lucide="list"></i>대기 게임</span><span class="badge" id="queueCount">0</span></div>
@@ -190,21 +186,38 @@
     </div>
 </div>
 
-<!-- MODAL: 고정 파트너 같이 뛴 횟수 안내 -->
-<div class="modal-bg" id="modalPairWarn">
+<!-- MODAL: 매칭 안내 (고정 파트너 · 대기 게임 · 인원 부족 공용) -->
+<div class="modal-bg" id="modalNotice">
     <div class="modal modal-sm">
-        <div class="modal-top"><h3><i data-lucide="alert-triangle"></i>고정 파트너 안내</h3><button class="btn-x" onclick="closeModal('modalPairWarn')">&times;</button></div>
+        <div class="modal-top"><h3><i data-lucide="alert-triangle"></i><span id="noticeTitle"></span></h3><button class="btn-x" onclick="closeModal('modalNotice')">&times;</button></div>
         <div class="modal-mid">
             <div class="del-warn pair-warn">
-                <div class="del-name" id="pairWarnName"></div>
-                <div class="del-info" id="pairWarnInfo"></div>
+                <div class="del-name" id="noticeHead"></div>
+                <div class="del-info" id="noticeInfo"></div>
             </div>
-            <p class="modal-desc" style="margin-top:12px;text-align:center">그래도 매칭에 추가하시겠습니까?</p>
+            <p class="modal-desc" style="margin-top:12px;text-align:center" id="noticeDesc"></p>
         </div>
         <div class="modal-bot">
-            <button class="btn btn-ghost-sm" onclick="closeModal('modalPairWarn')">취소</button>
+            <button class="btn btn-ghost-sm" id="btnNoticeSub"></button>
             <div style="flex:1"></div>
-            <button class="btn btn-primary-sm" onclick="closeModal('modalPairWarn');selectPair(_pendingPair,true)">추가</button>
+            <button class="btn btn-primary-sm" id="btnNoticeMain"></button>
+        </div>
+    </div>
+</div>
+
+<!-- MODAL: 셔틀콕 미체크 안내 -->
+<div class="modal-bg" id="modalArrive">
+    <div class="modal modal-sm">
+        <div class="modal-top"><h3><i data-lucide="alert-triangle"></i>도착 확인</h3><button class="btn-x" onclick="closeModal('modalArrive')">&times;</button></div>
+        <div class="modal-mid">
+            <p class="arrive-count" id="arriveCount"></p>
+            <p class="modal-desc">와 있는 사람이 있으면 이름을 눌러 주세요.</p>
+            <div class="arrive-list" id="arriveList"></div>
+        </div>
+        <div class="modal-bot">
+            <button class="btn btn-ghost-sm" onclick="closeModal('modalArrive')">취소</button>
+            <div style="flex:1"></div>
+            <button class="btn btn-primary-sm" id="btnArriveMatch"></button>
         </div>
     </div>
 </div>
@@ -305,7 +318,7 @@
     <div class="loading-msg">내보내는 중...</div>
 </div>
 <script src="https://unpkg.com/lucide@0.454.0/dist/umd/lucide.min.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=24"></script>
 <script>
 lucide.createIcons();
 let _liQ = false;
