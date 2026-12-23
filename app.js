@@ -30,11 +30,16 @@ const CONFIG = {
     // 1인당 자동 최대: 남3·여1의 여자 / 여3·남1의 모두
     THREE_ONE_MAX: 2,
     ONE_THREE_MAX: 1,
+    // 혼복을 이미 한 사람은 한 게임마다 이만큼 뒤로 미룸 (몇 명에게 몰리거나 연달아 들어가지 않게)
+    MIXED_AGAIN_COST: 40,
+    // 최근 MIXED_RECENT 게임 중 혼복 하나마다 다음 혼복을 이만큼 뒤로 미룸 (초반에 혼복이 몰리지 않게)
+    MIXED_RECENT: 5,
+    MIXED_RECENT_COST: 15,
     // 늦게 온 사람의 첫 게임은 이만큼 쉰 것으로 봄
     LATE_REST_BONUS: 3,
     // 기다리는 인원(도착한 인원 - 코트당 4명)별 기준. meet: 같은 상대, mixed: 여자 혼복, queue: 자동 대기 게임
     LIMITS: [
-        { minWaiting:11, meet:3, mixed:2, queue:1 },
+        { minWaiting:11, meet:3, mixed:3, queue:1 },
         { minWaiting:6, meet:4, mixed:3, queue:1 },
         { minWaiting:-Infinity, meet:6, mixed:5, queue:0 },
     ],
@@ -724,7 +729,7 @@ function limitsFor(waiting) { return CONFIG.LIMITS.find(l => waiting >= l.minWai
 function matchContext() {
     const byId = new Map(S.players.map(p => [p.id, p]));
     const byName = new Map(S.players.map(p => [p.name, p]));
-    const X = { count:{}, meet:{}, partner:{}, mixed:{}, threeOne:{}, oneThree:{}, games:[] };
+    const X = { count:{}, meet:{}, partner:{}, mixed:{}, threeOne:{}, oneThree:{}, games:[], kinds:[] };
     const inc = (o, k) => { o[k] = (o[k] || 0) + 1; };
     const live = [...S.courts.map(c => c.game).filter(Boolean), ...S.queue].map(g => [g.teamA, g.teamB].map(t => t.map(id => byId.get(id))));
     const done = S.gameLog.map(g => [g.teamA, g.teamB].map(t => t.map(p => byName.get(p.name))));
@@ -739,9 +744,11 @@ function matchContext() {
         [tA, tB].forEach(t => { if (t.length === 2) inc(X.partner, idKey(t[0].id, t[1].id)); });
         if (four.length < 4) continue;
         const kind = kindOf(four);
+        X.kinds.push(kind);
         const tally = { '혼복':X.mixed, '남3·여1':X.threeOne, '여3·남1':X.oneThree }[kind];
         if (tally) four.forEach(p => inc(tally, p.id));
     }
+    X.recentMixed = X.kinds.slice(-CONFIG.MIXED_RECENT).filter(k => k === '혼복').length;
     X.active = S.players.filter(p => (p.status === 'waiting' || p.status === 'playing') && isHere(p));
     X.waiting = X.active.length - 4 * S.courts.length;
     X.lim = limitsFor(X.waiting);
@@ -857,6 +864,7 @@ function evalFour(four, X, fixed = []) {
     const warns = [], counts = []; // counts: 급수와 상관없는 횟수 안내. 직접 매칭에서는 이것만 표시
     let overMet = false; // 같은 상대 기준을 넘김 (화면에는 repeatGroups로 묶어서 표시)
     let score = split.cost;
+    if (kind === '혼복') score += CONFIG.MIXED_RECENT_COST * X.recentMixed;
     if (!split.proper) warns.push('고정 파트너 때문에 남녀 팀으로 나눌 수 없음');
     if (kind === '남3·여1' && !isThreeOneOK(four)) { score += 1000; warns.push('남3·여1은 여자 C급 이상과 1~2급수 아래 남자만 권장'); }
     if (split.diff >= 2) warns.push(`팀 합 차이 ${split.diff}점`);
@@ -871,6 +879,7 @@ function evalFour(four, X, fixed = []) {
     };
     four.forEach((p, i) => {
         if (kind === '혼복' && p.gender === '여') over(p, X.mixed, lim.mixed, '혼복');
+        if (kind === '혼복') score += CONFIG.MIXED_AGAIN_COST * (X.mixed[p.id] || 0);
         if (kind === '남3·여1' && p.gender === '여') over(p, X.threeOne, CONFIG.THREE_ONE_MAX, '남3·여1');
         if (kind === '여3·남1') over(p, X.oneThree, CONFIG.ONE_THREE_MAX, '여3·남1');
 
