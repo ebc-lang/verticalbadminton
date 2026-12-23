@@ -838,10 +838,23 @@ function repeatHtml(groups, label) {
     </div>`;
 }
 
+/** 직접 매칭의 팀 나누기. 자동 매칭 점수는 쓰지 않고 급수 합이 가장 비슷하게 (고정 파트너 · 남녀 팀은 유지, 합이 같으면 덜 뛴 파트너끼리) */
+function manualSplit(four, X) {
+    const kind = kindOf(four);
+    return [[0,1,2,3], [0,2,1,3], [0,3,1,2]].map(o => {
+        const s = o.map(i => four[i]), v = s.map(p => handicapLevel(p, kind));
+        const teamA = s.slice(0, 2), teamB = s.slice(2), sumA = v[0] + v[1], sumB = v[2] + v[3];
+        const apart = S.pairs.filter(pr => pr.every(id => s.some(p => p.id === id)) && ![teamA, teamB].some(t => pr.every(id => t.some(p => p.id === id)))).length;
+        const sameGender = kind === '혼복' && s[0].gender === s[1].gender ? 1 : 0;
+        const again = [teamA, teamB].reduce((n, t) => n + (X.partner[idKey(t[0].id, t[1].id)] || 0), 0);
+        return { teamA, teamB, sumA, sumB, order:[apart, sameGender, Math.abs(sumA - sumB), again] };
+    }).sort((a, b) => { const i = a.order.findIndex((x, i) => x !== b.order[i]); return i < 0 ? 0 : a.order[i] - b.order[i]; })[0];
+}
+
 function evalFour(four, X, fixed = []) {
     const split = bestSplit(four, X), kind = split.kind, lim = X.lim;
     const isFixed = (...ps) => ps.every(p => fixed.includes(p.id));
-    const warns = [];
+    const warns = [], counts = []; // counts: 급수와 상관없는 횟수 안내. 직접 매칭에서는 이것만 표시
     let overMet = false; // 같은 상대 기준을 넘김 (화면에는 repeatGroups로 묶어서 표시)
     let score = split.cost;
     if (!split.proper) warns.push('고정 파트너 때문에 남녀 팀으로 나눌 수 없음');
@@ -854,7 +867,7 @@ function evalFour(four, X, fixed = []) {
         const n = tally[p.id] || 0;
         if (n < max) return;
         score += 400 * (n - max + 1);
-        warns.push(`${p.name} ${label} ${n + 1}게임째 (최대 ${max})`);
+        counts.push(`${p.name} ${label} ${n + 1}게임째 (최대 ${max})`);
     };
     four.forEach((p, i) => {
         if (kind === '혼복' && p.gender === '여') over(p, X.mixed, lim.mixed, '혼복');
@@ -866,7 +879,7 @@ function evalFour(four, X, fixed = []) {
         score -= 6 * rest + (left <= 0 ? 3000 * (1 - left) : left === 1 ? 250 : left === 2 ? 60 : 0);
         if ((p.streak || 0) >= CONFIG.MAX_STREAK && rest === 0) {
             score += 20000;
-            if (!isFixed(p)) warns.push(`${p.name} ${CONFIG.MAX_STREAK + 1}연속 출전`);
+            if (!isFixed(p)) counts.push(`${p.name} ${CONFIG.MAX_STREAK + 1}연속 출전`);
         }
         for (const q of four.slice(i + 1)) {
             if (isPair(p.id, q.id)) continue;
@@ -875,7 +888,7 @@ function evalFour(four, X, fixed = []) {
             if (m >= lim.meet && !isFixed(p, q)) overMet = true;
         }
     });
-    return { score, split, warns, overMet, kind };
+    return { score, split, warns:[...warns, ...counts], counts, overMet, kind };
 }
 
 /** 고정 파트너 규칙: 3게임 전에는 항상 함께, 3게임을 채우면 자동으로는 함께 넣지 않음 */
@@ -1085,7 +1098,7 @@ function manualMatch() {
     if (S.selectedIds.length !== 4) { toast('4명을 선택해주세요', 'err'); return; }
     const players = S.selectedIds.map(id => S.players.find(p => p.id === id)).filter(Boolean);
     players.forEach(p => arrive(p, 'manual')); // 직접 넣은 사람은 와 있는 사람
-    addToQueue(bestSplit(players, matchContext()));
+    addToQueue(manualSplit(players, matchContext()));
 }
 
 function addToQueue({ teamA, teamB }) {
@@ -1288,8 +1301,8 @@ function renderPreview() {
         return;
     }
     if (count === 4) {
-        const X = matchContext(), { split, warns, overMet, kind } = evalFour(players, X);
-        const repeats = repeatGroups(X, S.selectedIds), bad = warns.length || overMet;
+        const X = matchContext(), { counts, kind } = evalFour(players, X), split = manualSplit(players, X);
+        const repeats = repeatGroups(X, S.selectedIds);
         const team = (label, t, sum) => `
                 <div class="preview-team">
                     <div class="preview-team-label">${label} (${sum})</div>
@@ -1305,9 +1318,9 @@ function renderPreview() {
                 ${team('TEAM B', split.teamB, split.sumB)}
             </div>
             ${repeatHtml(repeats, n => `이번이 ${n + 1}번째`)}
-            ${warns.length || !bad ? `<div class="preview-check ${warns.length ? 'warn' : ''}">
-                <i data-lucide="${warns.length ? 'alert-triangle' : 'check'}"></i>
-                <div>${warns.length ? warns.map(w => `<div>${w}</div>`).join('') : '매칭 규칙에 맞는 조합입니다'}</div>
+            ${counts.length ? `<div class="preview-check warn">
+                <i data-lucide="alert-triangle"></i>
+                <div>${counts.map(w => `<div>${w}</div>`).join('')}</div>
             </div>` : ''}
             <div class="preview-actions">
                 <button class="btn btn-ghost-sm" onclick="clearSelection()">취소</button>
