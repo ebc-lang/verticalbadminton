@@ -40,6 +40,8 @@ const CONFIG = {
     ],
     // 직접 매칭에서 유형별로 추천할 인원 수
     RECO_COUNT: 4,
+    // 고정 파트너가 아닌데 이 게임 수 이상 함께 뛴 인원을 대기 인원 위에 표시
+    REPEAT_MIN: 3,
     // 출석을 자동 저장하는 시각 (24시간 HH:MM, 빈 값이면 사용 안 함)
     ATT_AUTO_TIME: '22:30',
 };
@@ -407,7 +409,7 @@ function startGame(cid) {
     // 해당 게임을 큐에서 꺼내기
     const g = S.queue.splice(gameIdx, 1)[0];
     S.lastGameDay = todayStr();
-    court.game = { teamA:g.teamA, teamB:g.teamB, type:g.type, startTime:Date.now(), elapsed:0 };
+    court.game = { teamA:g.teamA, teamB:g.teamB, type:g.type, startTime:Date.now(), elapsed:0, logAt:S.gameLog.length };
     [...g.teamA,...g.teamB].forEach(pid => {
         const p = S.players.find(x => x.id === pid);
         if (p) {
@@ -468,9 +470,11 @@ function cancelGame(cid) {
     if (!confirm(`${court.name} 게임을 취소하시겠습니까?\n(게임수에 반영되지 않습니다)`)) return;
     clearInterval(S.timers[cid]); delete S.timers[cid];
     const playedIds = [...court.game.teamA, ...court.game.teamB];
+    // 코트에 있는 동안 끝난 게임 수만큼 쉰 것으로 되돌림
+    const missed = S.gameLog.length - (court.game.logAt ?? S.gameLog.length);
     playedIds.forEach(pid => {
         const p = S.players.find(x => x.id === pid);
-        if (p) { p.status = 'waiting'; p.streak = Math.max(0, (p.streak || 0) - 1); }
+        if (p) { p.status = 'waiting'; p.restCount += missed; p.streak = Math.max(0, (p.streak || 0) - 1); }
     });
     court.game = null;
     renderAll(); toast(`${court.name} 게임 취소됨 (기록 미반영)`, 'info');
@@ -531,21 +535,33 @@ function doRemovePlayer() {
     }
 }
 
-function toggleShuttle(pid, evt) {
-    evt.stopPropagation();
+function toggleShuttle(pid, evt, confirmed = false) {
+    evt?.stopPropagation();
     const p = S.players.find(x => x.id === pid);
     if (!p) return;
+    // 늦참인데 잘못 체크했다가 해제하면 체크 전으로 되돌림 (이미 게임한 선수는 실제로 온 것이므로 제외)
+    const undo = p.shuttle && !p.gameCount && p.status !== 'playing' && p.lateUndo;
+    const g = undo && queuedGame(pid);
+    if (g && !confirmed) { noticeQueued(p, g, '늦참', () => toggleShuttle(pid, null, true)); return; }
     const wasHere = isHere(p);
     p.shuttle = !p.shuttle;
     if (p.shuttle) {
-        if (p.status === 'late') setStatus(p, 'waiting');
+        p.lateUndo = null;
+        if (p.status === 'late') {
+            if (!p.gameCount) p.lateUndo = { restCount:p.restCount, arrivedAt:p.arrivedAt || null, arrivedBy:p.arrivedBy || null, adj:p.adj || 0, bonus:p.bonus || 0, pausedAt:p.pausedAt ?? null };
+            setStatus(p, 'waiting');
+        }
         arrive(p, 'shuttle', wasHere);
+    } else if (undo) {
+        if (g) dropQueuedGames(pid);
+        setStatus(p, 'late');
+        Object.assign(p, undo, { lateUndo:null });
     } else if (p.arrivedBy === 'shuttle' && !p.gameCount && p.status !== 'playing') {
         // 잘못 체크했다가 해제한 경우 도착도 취소
         p.arrivedAt = null; p.adj = 0; p.bonus = 0;
     }
     renderAll();
-    toast(`${p.name} 셔틀콕 ${p.shuttle ? '제출' : '미제출'}`, 'info');
+    toast(`${p.name} 셔틀콕 ${p.shuttle ? '제출' : '미제출'}${undo ? ' · 늦참으로 되돌림' : ''}`, 'info');
 }
 
 function toggleSelect(pid, confirmed = false) {
@@ -597,6 +613,18 @@ function changeStatus(newStatus) {
     dropdownTarget = null;
 }
 
+/** 대기 게임에 편성된 선수의 상태를 바꾸기 전 안내 */
+function noticeQueued(p, g, label, fn) {
+    renderPlayers(); // 안내창을 그냥 닫아도 목록의 표시가 원래대로 남도록
+    const others = [...g.teamA, ...g.teamB].filter(id => id !== p.id).map(id => S.players.find(x => x.id === id)?.name).filter(Boolean);
+    showNotice({
+        title:'대기 게임에 편성된 선수입니다', head:`${p.name} → ${label}`, info:`함께 편성: ${others.join(' · ')}`,
+        desc:`${label}으로 바꾸면 이 대기 게임이 취소됩니다.<br>나머지 선수는 다시 편성할 수 있습니다.`,
+        sub:{ label:'그대로 두기' },
+        main:{ label:'게임 취소하고 변경', fn },
+    });
+}
+
 /** select 드롭다운에서 직접 상태 변경 */
 function changeStatusDirect(pid, newStatus, confirmed = false) {
     const p = S.players.find(x => x.id === pid);
@@ -604,17 +632,11 @@ function changeStatusDirect(pid, newStatus, confirmed = false) {
     const label = newStatus === 'waiting' ? '대기' : newStatus === 'resting' ? '휴식' : '늦참';
     const g = newStatus !== 'waiting' && queuedGame(pid);
     if (g && !confirmed) {
-        renderPlayers(); // 안내창을 그냥 닫아도 목록의 상태 표시가 원래대로 남도록
-        const others = [...g.teamA, ...g.teamB].filter(id => id !== pid).map(id => S.players.find(x => x.id === id)?.name).filter(Boolean);
-        showNotice({
-            title:'대기 게임에 편성된 선수입니다', head:`${p.name} → ${label}`, info:`함께 편성: ${others.join(' · ')}`,
-            desc:`${label}으로 바꾸면 이 대기 게임이 취소됩니다.<br>나머지 선수는 다시 편성할 수 있습니다.`,
-            sub:{ label:'그대로 두기' },
-            main:{ label:'게임 취소하고 변경', fn:() => changeStatusDirect(pid, newStatus, true) },
-        });
+        noticeQueued(p, g, label, () => changeStatusDirect(pid, newStatus, true));
         return;
     }
     if (g) dropQueuedGames(pid);
+    p.lateUndo = null; // 직접 바꾼 상태를 우선
     setStatus(p, newStatus);
     renderAll();
     toast(`${p.name} → ${label}`, 'info');
@@ -702,13 +724,14 @@ function limitsFor(waiting) { return CONFIG.LIMITS.find(l => waiting >= l.minWai
 function matchContext() {
     const byId = new Map(S.players.map(p => [p.id, p]));
     const byName = new Map(S.players.map(p => [p.name, p]));
-    const X = { count:{}, meet:{}, partner:{}, mixed:{}, threeOne:{}, oneThree:{} };
+    const X = { count:{}, meet:{}, partner:{}, mixed:{}, threeOne:{}, oneThree:{}, games:[] };
     const inc = (o, k) => { o[k] = (o[k] || 0) + 1; };
     const live = [...S.courts.map(c => c.game).filter(Boolean), ...S.queue].map(g => [g.teamA, g.teamB].map(t => t.map(id => byId.get(id))));
     const done = S.gameLog.map(g => [g.teamA, g.teamB].map(t => t.map(p => byName.get(p.name))));
     for (const teams of [...done, ...live]) {
         const [tA, tB] = teams.map(t => t.filter(Boolean)); // 삭제된 선수 제외
         const four = [...tA, ...tB];
+        X.games.push(four.map(p => p.id));
         four.forEach((p, i) => {
             inc(X.count, p.id);
             four.slice(i + 1).forEach(q => inc(X.meet, idKey(p.id, q.id)));
@@ -785,13 +808,41 @@ function isThreeOneOK(four) {
 }
 
 /**
- * 4명 조합 평가 → { score, split, warns }
+ * 4명 조합 평가 → { score, split, warns, overMet }
  * fixed: 직접 고른 사람들. 이들끼리 이미 정해진 문제는 추천을 막지 않도록 warns에서 제외
  */
+/** 고정 파트너가 아닌데 같은 게임에 CONFIG.REPEAT_MIN번 이상 함께 들어간 인원. within: 이 사람들 안에서만 찾음 */
+function repeatGroups(X, within = null) {
+    const count = new Map();
+    for (const game of X.games) {
+        const ids = game.filter(id => !within || within.includes(id)).sort();
+        for (let mask = 1; mask < 1 << ids.length; mask++) {
+            const g = ids.filter((_, i) => mask >> i & 1);
+            if (g.length > 1) count.set(g.join('|'), (count.get(g.join('|')) || 0) + 1);
+        }
+    }
+    const kept = [];
+    [...count].map(([k, n]) => ({ ids:k.split('|'), n }))
+        .filter(g => g.n >= CONFIG.REPEAT_MIN && !S.pairs.some(pr => pr.every(id => g.ids.includes(id))))
+        .sort((a, b) => b.ids.length - a.ids.length || b.n - a.n)
+        // 3명으로 이미 보여 준 횟수를 그 안의 2명으로 또 보여 주지 않음
+        .forEach(g => { if (!kept.some(k => k.n >= g.n && g.ids.every(id => k.ids.includes(id)))) kept.push(g); });
+    return kept.sort((a, b) => b.n - a.n || b.ids.length - a.ids.length);
+}
+function repeatHtml(groups, label) {
+    if (!groups.length) return '';
+    const name = id => S.players.find(p => p.id === id);
+    return `<div class="repeat-box">
+        <div class="repeat-head"><i data-lucide="repeat"></i>계속 같이 뛴 인원${groups.length > 1 ? `<span>${groups.length}</span>` : ''}</div>
+        <div class="repeat-list${groups.length > 2 ? ' many' : ''}">${groups.map(g => `<div class="repeat-row"><span class="repeat-names">${g.ids.map(id => `<span>${name(id).name}</span>`).join('')}</span><b>${label(g.n)}</b></div>`).join('')}</div>
+    </div>`;
+}
+
 function evalFour(four, X, fixed = []) {
     const split = bestSplit(four, X), kind = split.kind, lim = X.lim;
     const isFixed = (...ps) => ps.every(p => fixed.includes(p.id));
     const warns = [];
+    let overMet = false; // 같은 상대 기준을 넘김 (화면에는 repeatGroups로 묶어서 표시)
     let score = split.cost;
     if (!split.proper) warns.push('고정 파트너 때문에 남녀 팀으로 나눌 수 없음');
     if (kind === '남3·여1' && !isThreeOneOK(four)) { score += 1000; warns.push('남3·여1은 여자 C급 이상과 1~2급수 아래 남자만 권장'); }
@@ -821,10 +872,10 @@ function evalFour(four, X, fixed = []) {
             if (isPair(p.id, q.id)) continue;
             const m = X.meet[idKey(p.id, q.id)] || 0;
             score += m >= lim.meet ? 900 * (m - lim.meet + 1) : m === lim.meet - 1 ? 45 : 6 * m * m;
-            if (m >= lim.meet && !isFixed(p, q)) warns.push(`${p.name} · ${q.name} ${m + 1}번째 만남 (최대 ${lim.meet})`);
+            if (m >= lim.meet && !isFixed(p, q)) overMet = true;
         }
     });
-    return { score, split, warns, kind };
+    return { score, split, warns, overMet, kind };
 }
 
 /** 고정 파트너 규칙: 3게임 전에는 항상 함께, 3게임을 채우면 자동으로는 함께 넣지 않음 */
@@ -881,7 +932,7 @@ function recommend() {
         if (only && kind !== only) return;
         if (!pairsAllowed(four.map(p => p.id), X, fixed, canAdd)) return;
         const r = evalFour(four, X, fixed);
-        if (r.warns.length) return;
+        if (r.warns.length || r.overMet) return;
         four.slice(sel.length).forEach(p => { if (!(best[kind].get(p) <= r.score)) best[kind].set(p, r.score); });
     });
     const men = sel.filter(p => p.gender === '남').length, women = sel.length - men;
@@ -1150,7 +1201,6 @@ let _reco = []; // 직접 매칭 추천 (목록과 매칭 패널이 함께 사�
 function renderPlayers() {
     _reco = recommend();
     const list = $('#playerList');
-    const search = ($('#searchPlayer')?.value||'').toLowerCase();
     const filter = $('.chip.active')?.dataset.filter || 'all';
 
     // 대기열에 편성된 인원 id (게임중과 동일하게 선택 불가 처리)
@@ -1158,7 +1208,6 @@ function renderPlayers() {
     S.queue.forEach(g => { g.teamA.forEach(id => queuedIds.add(id)); g.teamB.forEach(id => queuedIds.add(id)); });
 
     let arr = S.players.filter(p => {
-        if (search && !p.name.toLowerCase().includes(search)) return false;
         if (filter !== 'all' && p.status !== filter) return false;
         return true;
     });
@@ -1199,7 +1248,7 @@ function renderPlayers() {
                     ${recoKinds.length ? `<span class="pr-reco"><b>추천</b>${[...new Set(recoKinds.map(k => k.includes('3') ? '3:1' : k))].map(k => `<span class="reco-kind ${KIND_CLS[k]}">${k}</span>`).join('')}</span>` : ''}
                     <span class="pr-lv lv-${p.level}">${p.level}</span>
                     <span class="pr-gender ${genderCls}">${p.gender}</span>
-                    <input type="checkbox" class="pr-shuttle" ${p.shuttle?'checked':''} onclick="event.stopPropagation();toggleShuttle('${p.id}',event)" title="셔틀콕 제출">
+                    <label class="pr-shuttle-hit" onclick="event.stopPropagation()"><input type="checkbox" class="pr-shuttle" ${p.shuttle?'checked':''} onclick="event.stopPropagation();toggleShuttle('${p.id}',event)" title="셔틀콕 제출"></label>
                     <span class="pr-games${p.gameCount > 0 ? ' has-games' : ''}">${p.gameCount}</span>
                     <span class="pr-rest ${restCls}">${restVal}쉼</span>
                     <select class="pr-status-select" onclick="event.stopPropagation()" onchange="changeStatusDirect('${p.id}',this.value)">
@@ -1214,7 +1263,14 @@ function renderPlayers() {
             </div>`;
         }).join('');
     }
-    $('#waitingCount').textContent = S.players.filter(p => p.status === 'waiting').length;
+    // 편성 가능: 와 있고 대기 게임에 없는 사람 / 예약: 대기 게임에 편성 / 미도착: 늦참이거나 셔틀콕 미체크
+    const waiting = S.players.filter(p => p.status === 'waiting');
+    const reserved = waiting.filter(p => queuedIds.has(p.id)).length;
+    const free = waiting.filter(p => !queuedIds.has(p.id) && isHere(p)).length;
+    $('#repeatSlot').innerHTML = repeatHtml(repeatGroups(matchContext()), n => `${n}게임`);
+    $('#cntFree').textContent = free;
+    $('#cntReserved').textContent = reserved;
+    $('#cntAbsent').textContent = waiting.length - reserved - free + S.players.filter(p => p.status === 'late').length;
 }
 
 const KIND_CLS = { '남복':'k-m', '여복':'k-f', '혼복':'k-mix', '남3·여1':'k-sp', '여3·남1':'k-sp', '3:1':'k-sp' };
@@ -1232,11 +1288,12 @@ function renderPreview() {
         return;
     }
     if (count === 4) {
-        const { split, warns, kind } = evalFour(players, matchContext());
+        const X = matchContext(), { split, warns, overMet, kind } = evalFour(players, X);
+        const repeats = repeatGroups(X, S.selectedIds), bad = warns.length || overMet;
         const team = (label, t, sum) => `
                 <div class="preview-team">
                     <div class="preview-team-label">${label} (${sum})</div>
-                    ${t.map(p=>`<div class="team-player"><span class="pr-lv lv-${p.level}">${p.level}</span>${p.name}</div>`).join('')}
+                    ${t.map(p=>`<button class="team-player" onclick="toggleSelect('${p.id}')" title="${p.name} 빼기"><span class="pr-lv lv-${p.level}">${p.level}</span><span class="tp-name">${p.name}</span><i data-lucide="x"></i></button>`).join('')}
                 </div>`;
         area.innerHTML = `
         <div class="preview-game">
@@ -1247,10 +1304,11 @@ function renderPreview() {
                 <div class="preview-vs">VS</div>
                 ${team('TEAM B', split.teamB, split.sumB)}
             </div>
-            <div class="preview-check ${warns.length ? 'warn' : ''}">
+            ${repeatHtml(repeats, n => `이번이 ${n + 1}번째`)}
+            ${warns.length || !bad ? `<div class="preview-check ${warns.length ? 'warn' : ''}">
                 <i data-lucide="${warns.length ? 'alert-triangle' : 'check'}"></i>
                 <div>${warns.length ? warns.map(w => `<div>${w}</div>`).join('') : '매칭 규칙에 맞는 조합입니다'}</div>
-            </div>
+            </div>` : ''}
             <div class="preview-actions">
                 <button class="btn btn-ghost-sm" onclick="clearSelection()">취소</button>
                 <button class="btn btn-primary-sm" onclick="manualMatch()">대기열 추가</button>
@@ -1520,10 +1578,35 @@ function todayStr() {
     return `${d.getFullYear()}-${(d.getMonth()+1).toString().padStart(2,'0')}-${d.getDate().toString().padStart(2,'0')}`;
 }
 
+/** 화면 위 저장 상태. saved: 시트에서 다시 읽어 확인됨 */
+const SAVE_TEXT = { saving:'저장 중', saved:'시트 저장됨', local:'기기에만 저장', unchecked:'시트 확인 안 됨', fail:'저장 안 됨' };
+const SAVE_TITLE = {
+    saving:'시트에 저장하고 있습니다', saved:'시트에 저장된 것을 확인했습니다',
+    local:'이 기기에는 저장됐지만 시트로 보내지 못했습니다. 누르면 다시 보냅니다',
+    unchecked:'시트로 보냈지만 저장됐는지 확인하지 못했습니다. 누르면 다시 보냅니다',
+    fail:'이 기기에도 저장하지 못했습니다. 누르면 다시 시도합니다',
+};
+let _lastSavedAt = 0, _saveKind = '';
+function setSaveStatus(kind) {
+    _saveKind = kind;
+    const el = $('#saveStatus');
+    if (!el) return;
+    el.className = `save-status ${kind}`;
+    el.title = SAVE_TITLE[kind];
+    $('#saveStatusText').textContent = SAVE_TEXT[kind];
+}
+function retrySave() {
+    if (_saveKind === 'saved' || _saveKind === 'saving') { toast(SAVE_TITLE[_saveKind], 'info'); return; }
+    if (!S.players.length) { toast('저장할 명단이 없습니다', 'info'); return; } // 빈 명단으로 시트를 덮어쓰지 않도록
+    toast('다시 저장합니다', 'info');
+    saveState();
+}
+
 function saveState() {
     try {
         const data = {
             savedDate: todayStr(),
+            savedAt: (_lastSavedAt = Math.max(Date.now(), _lastSavedAt + 1)),
             players: S.players,
             courts: S.courts,        // court.game.startTime(절대 ms) 포함 → 복원 시 경과시간 재계산
             queue: S.queue,
@@ -1536,8 +1619,9 @@ function saveState() {
             exportedGameNums: [..._exportedGameNums],
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+        setSaveStatus(CONFIG.APPS_SCRIPT_URL ? 'saving' : 'local');
         scheduleSyncToSheet(data);
-    } catch (e) { /* 저장 실패(용량 등)는 조용히 무시 — 기존 동작에 영향 없음 */ }
+    } catch (e) { setSaveStatus('fail'); /* 저장 실패(용량 등) — 매칭은 계속 가능 */ }
 }
 
 /** localStorage/시트에서 읽은 저장 데이터를 S에 반영. 다른 날짜 데이터는 폐기(출석 오염 방지) */
@@ -1588,7 +1672,24 @@ async function syncStateToSheet(data) {
             headers: {'Content-Type':'application/json'},
             body: JSON.stringify({ action:'saveState', sheetTab: CONFIG.STATE_TAB, state: JSON.stringify(data) }),
         });
-    } catch (e) { /* 오프라인이면 무시. localStorage엔 이미 저장됨 — 다음 변경 시 재동기화 */ }
+    } catch (e) {
+        // 오프라인. localStorage엔 이미 저장됨 — 다음 변경 시 재동기화
+        if (data.savedAt === _lastSavedAt) setSaveStatus('local');
+        return;
+    }
+    confirmStateSaved(data.savedAt);
+}
+
+/** no-cors라 응답을 못 읽으므로, 시트를 다시 읽어 방금 보낸 내용인지 비교 (읽은 값은 화면에 적용하지 않음) */
+async function confirmStateSaved(at) {
+    for (const wait of [1000, 5000]) {
+        await new Promise(res => setTimeout(res, wait));
+        if (at !== _lastSavedAt || _sessionEnding) return; // 그사이 새로 저장했으면 그쪽에서 확인
+        const got = await fetchStateFromSheet();
+        if (at !== _lastSavedAt || _sessionEnding) return;
+        if (got?.savedAt === at) { setSaveStatus('saved'); return; }
+    }
+    setSaveStatus('unchecked');
 }
 
 /**
@@ -1832,7 +1933,6 @@ function initEvents() {
         renderPlayers();
     });
 
-    $('#searchPlayer').oninput = renderPlayers;
 
     // 모달 닫기
     $$('.modal-bg').forEach(bg => bg.onclick = e => { if (e.target === bg) bg.classList.remove('show'); });
