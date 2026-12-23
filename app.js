@@ -40,6 +40,8 @@ const CONFIG = {
     ],
     // 직접 매칭에서 유형별로 추천할 인원 수
     RECO_COUNT: 4,
+    // 출석을 자동 저장하는 시각 (24시간 HH:MM, 빈 값이면 사용 안 함)
+    ATT_AUTO_TIME: '22:30',
 };
 
 const S = {
@@ -259,8 +261,18 @@ function showSaveModal() {
     checkAttendanceExportedFromSheet();
 }
 
-async function confirmSave() {
+async function confirmSave(again = false) {
     const played = S.players.filter(p => p.gameCount > 0);
+    if (_attendanceExported && again !== true) {
+        closeModal('modalSave');
+        showNotice({
+            title:'이미 저장된 출석이 있습니다', head:'오늘 출석이 시트에 있습니다',
+            desc:'다시 저장하면 같은 사람이 시트에 한 번 더 추가됩니다.<br>새로 저장하려면 시트의 오늘 기록을 먼저 지워 주세요.',
+            sub:{ label:'그래도 저장', fn:() => confirmSave(true) },
+            main:{ label:'저장 안 함' },
+        });
+        return;
+    }
     if (!CONFIG.APPS_SCRIPT_URL) {
         const d = new Date();
         const ds = `${d.getFullYear()}-${(d.getMonth()+1).toString().padStart(2,'0')}-${d.getDate().toString().padStart(2,'0')}`;
@@ -275,21 +287,80 @@ async function confirmSave() {
 }
 
 // '출석 저장' 버튼과 '운동 종료' 양쪽에서 공용으로 쓰는 출석기록 탭 저장 로직
-async function saveAttendanceToSheet(played) {
+// quiet: 자동 저장용. 화면을 가리지 않고, 결과 안내는 호출한 쪽에서 함
+// 반환값: 보내기 실패면 null, 성공이면 { check } (check는 시트 재확인 결과 Promise)
+async function saveAttendanceToSheet(played, quiet = false) {
     const d = new Date();
     const ds = `${d.getFullYear()}-${(d.getMonth()+1).toString().padStart(2,'0')}-${d.getDate().toString().padStart(2,'0')}`;
-    showLoading('출석 내보내는 중...');
+    _attSending = true;
+    if (!quiet) showLoading('출석 내보내는 중...');
     try {
         await fetch(CONFIG.APPS_SCRIPT_URL, { method:'POST', mode:'no-cors', headers:{'Content-Type':'application/json'}, body:JSON.stringify({action:'saveAttendance',date:ds,players:played.map(p=>({name:p.name,level:p.level,gender:p.gender,gameCount:p.gameCount}))}) });
-        toast('출석 저장 완료!', 'ok');
+        if (!quiet) toast('출석 저장 완료!', 'ok');
+        _attSentAt = Date.now();
         _attendanceExported = true;
         refreshAttExportStatus();
         saveState();
         // 시트에 실제로 반영됐는지 재확인 (지연 반영/실패 등으로 어긋나면 배지 정정)
-        checkAttendanceExportedFromSheet();
-    } catch { toast('저장 실패', 'err'); } finally {
-        hideLoading();
+        return { check: checkAttendanceExportedFromSheet() };
+    } catch { if (!quiet) toast('저장 실패', 'err'); return null; } finally {
+        _attSending = false;
+        if (!quiet) hideLoading();
     }
+}
+
+// ---- 출석 자동 저장 (CONFIG.ATT_AUTO_TIME) ----
+let _attSending = false, _attSentAt = 0;
+let _autoAttDay = '';       // 오늘 자동 저장을 끝낸 날짜
+let _autoAttRetryAt = 0;    // 보내기에 실패했을 때 다음 시도 시각
+let _autoAttBusy = false;
+
+/** 게임중인 선수는 지금 뛰는 게임까지 1게임으로 셈 */
+function autoAttendanceList() {
+    return S.players.filter(p => p.gameCount > 0 || p.status === 'playing')
+        .map(p => ({ name:p.name, level:p.level, gender:p.gender, gameCount:p.gameCount + (p.status === 'playing' ? 1 : 0) }));
+}
+
+/** 정해진 시각이 지났고 시트에 오늘 출석이 없으면 저장. 화면이 꺼져 있었다면 다시 켰을 때 (자정 전까지) 실행됨 */
+async function autoSaveAttendance() {
+    if (!CONFIG.ATT_AUTO_TIME || !CONFIG.APPS_SCRIPT_URL || _sessionEnding || _autoAttBusy || _attSending) return;
+    const d = new Date(), day = todayStr(), now = Date.now();
+    const hm = `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+    if (hm < CONFIG.ATT_AUTO_TIME || _autoAttDay === day || now < _autoAttRetryAt || now - _attSentAt < 30000) return;
+    // 어제 켜 둔 화면에 남은 명단을 오늘 출석으로 저장하지 않도록
+    const list = S.lastGameDay && S.lastGameDay !== day ? [] : autoAttendanceList();
+    if (!list.length) { _autoAttDay = day; return; }
+    _autoAttBusy = true;
+    try {
+        // 시트를 못 읽으면 이 기기의 저장 기록으로 판단
+        const found = await checkAttendanceExportedFromSheet();
+        if (_sessionEnding) return;
+        if (found ?? _attendanceExported) { _autoAttDay = day; return; }
+        const sent = await saveAttendanceToSheet(list, true);
+        if (!sent) {
+            if (!_autoAttRetryAt) toast('출석 자동 저장 실패. 인터넷이 연결되면 다시 시도합니다.', 'err');
+            _autoAttRetryAt = Date.now() + 30000;
+            return;
+        }
+        _autoAttDay = day;
+        let saved = await sent.check;
+        if (saved === false) {
+            await new Promise(res => setTimeout(res, 5000));
+            saved = await checkAttendanceExportedFromSheet();
+        }
+        if (saved) toast(`출석 ${list.length}명 자동 저장 완료`, 'ok');
+        else showNotice({
+            title:'출석 자동 저장 확인 필요', head:`${list.length}명을 시트로 보냈습니다`,
+            desc:'시트에 들어갔는지 확인하지 못했습니다.<br>구글시트의 출석기록 탭을 확인하고, 없으면 출석 저장을 눌러 주세요.',
+            main:{ label:'확인' },
+        });
+    } finally { _autoAttBusy = false; }
+}
+
+function startAutoAttendance() {
+    setInterval(autoSaveAttendance, 5000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) autoSaveAttendance(); });
+    autoSaveAttendance();
 }
 
 // ============ COURTS ============
@@ -316,24 +387,26 @@ function startGame(cid) {
     const court = S.courts.find(x => x.id === cid);
     if (!court || court.game || !S.queue.length) return;
 
-    // 대기열에서 시작 가능한 게임 찾기 (모든 선수가 playing이 아닌 게임)
+    // 대기열에서 시작 가능한 게임 찾기 (모든 선수가 대기 상태인 게임)
     let gameIdx = -1;
     for (let i = 0; i < S.queue.length; i++) {
         const g = S.queue[i];
         const allReady = [...g.teamA, ...g.teamB].every(pid => {
             const p = S.players.find(x => x.id === pid);
-            return p && p.status !== 'playing';
+            return p?.status === 'waiting';
         });
         if (allReady) { gameIdx = i; break; }
     }
 
     if (gameIdx === -1) {
-        toast('대기 게임의 선수가 아직 게임중입니다. 현재 게임을 먼저 종료하세요.', 'err');
+        const busy = S.queue.some(g => [...g.teamA, ...g.teamB].some(id => S.players.find(x => x.id === id)?.status === 'playing'));
+        toast(busy ? '대기 게임의 선수가 아직 게임중입니다. 현재 게임을 먼저 종료하세요.' : '대기 게임에 뛸 수 없는 선수가 있습니다. 그 게임을 삭제하고 다시 짜 주세요.', 'err');
         return;
     }
 
     // 해당 게임을 큐에서 꺼내기
     const g = S.queue.splice(gameIdx, 1)[0];
+    S.lastGameDay = todayStr();
     court.game = { teamA:g.teamA, teamB:g.teamB, type:g.type, startTime:Date.now(), elapsed:0 };
     [...g.teamA,...g.teamB].forEach(pid => {
         const p = S.players.find(x => x.id === pid);
@@ -408,6 +481,7 @@ function autoAssign() {
         const empty = S.courts.find(c => !c.game);
         if (!empty) break;
         startGame(empty.id);
+        if (!empty.game) break;
     }
 }
 
@@ -421,9 +495,14 @@ function addManual() {
     closeModal('modalAdd'); renderAll(); toast(`${name} 추가됨`, 'ok');
 }
 
+/** 이 선수가 들어 있는 대기 게임 */
+function queuedGame(pid) { return S.queue.find(g => g.teamA.includes(pid) || g.teamB.includes(pid)); }
+function dropQueuedGames(pid) { S.queue = S.queue.filter(g => !g.teamA.includes(pid) && !g.teamB.includes(pid)); }
+
 function removePlayer(pid) {
     const p = S.players.find(x => x.id === pid);
     if (p?.status === 'playing') { toast('게임중 삭제 불가', 'err'); return; }
+    dropQueuedGames(pid);
     S.players = S.players.filter(x => x.id !== pid);
     S.selectedIds = S.selectedIds.filter(x => x !== pid);
     S.pairs = S.pairs.filter(pr => !pr.includes(pid));
@@ -438,7 +517,7 @@ function confirmRemovePlayer(pid) {
     if (p.status === 'playing') { toast('게임중 삭제 불가', 'err'); return; }
     _pendingDelId = pid;
     $('#delPlayerName').textContent = p.name;
-    $('#delPlayerInfo').textContent = `${p.level}급 · ${p.gender} · ${p.gameCount}게임 · ${p.restCount}쉼`;
+    $('#delPlayerInfo').textContent = `${p.level}급 · ${p.gender} · ${p.gameCount}게임 · ${p.restCount}쉼` + (queuedGame(pid) ? ' · 편성된 대기 게임도 취소됩니다' : '');
     $('#modalDelPlayer').classList.add('show');
 }
 function doRemovePlayer() {
@@ -513,22 +592,32 @@ function showStatusDropdown(pid, evt) {
 function changeStatus(newStatus) {
     if (!dropdownTarget) return;
     const p = S.players.find(x => x.id === dropdownTarget);
-    if (p && p.status !== 'playing') {
-        setStatus(p, newStatus);
-        renderAll();
-        toast(`${p.name} → ${newStatus === 'waiting' ? '대기' : newStatus === 'resting' ? '휴식' : '늦참'}`, 'info');
-    }
+    if (p) changeStatusDirect(p.id, newStatus);
     $('#statusDropdown').classList.remove('show');
     dropdownTarget = null;
 }
 
 /** select 드롭다운에서 직접 상태 변경 */
-function changeStatusDirect(pid, newStatus) {
+function changeStatusDirect(pid, newStatus, confirmed = false) {
     const p = S.players.find(x => x.id === pid);
     if (!p || p.status === 'playing') return;
+    const label = newStatus === 'waiting' ? '대기' : newStatus === 'resting' ? '휴식' : '늦참';
+    const g = newStatus !== 'waiting' && queuedGame(pid);
+    if (g && !confirmed) {
+        renderPlayers(); // 안내창을 그냥 닫아도 목록의 상태 표시가 원래대로 남도록
+        const others = [...g.teamA, ...g.teamB].filter(id => id !== pid).map(id => S.players.find(x => x.id === id)?.name).filter(Boolean);
+        showNotice({
+            title:'대기 게임에 편성된 선수입니다', head:`${p.name} → ${label}`, info:`함께 편성: ${others.join(' · ')}`,
+            desc:`${label}으로 바꾸면 이 대기 게임이 취소됩니다.<br>나머지 선수는 다시 편성할 수 있습니다.`,
+            sub:{ label:'그대로 두기' },
+            main:{ label:'게임 취소하고 변경', fn:() => changeStatusDirect(pid, newStatus, true) },
+        });
+        return;
+    }
+    if (g) dropQueuedGames(pid);
     setStatus(p, newStatus);
     renderAll();
-    toast(`${p.name} → ${newStatus === 'waiting' ? '대기' : newStatus === 'resting' ? '휴식' : '늦참'}`, 'info');
+    toast(`${p.name} → ${label}`, 'info');
 }
 
 // ============ 도착 · 상태 전환 ============
@@ -1215,10 +1304,11 @@ function renderQueue() {
         const allIds = [...g.teamA, ...g.teamB];
         const allReady = allIds.every(id => {
             const p = S.players.find(x => x.id === id);
-            return p && p.status !== 'playing';
+            return p?.status === 'waiting';
         });
         const statusCls = allReady ? 'ready' : 'waiting';
-        const statusText = allReady ? '● 시작가능' : '⏳ 게임중 대기';
+        const blocked = allIds.some(id => !['waiting', 'playing'].includes(S.players.find(x => x.id === id)?.status));
+        const statusText = allReady ? '● 시작가능' : blocked ? '시작 불가' : '⏳ 게임중 대기';
 
         return `
     <div class="q-game ${statusCls}">
@@ -1442,6 +1532,7 @@ function saveState() {
             _cid: S._cid, _pid: S._pid, _gid: S._gid,
             restLimit: CONFIG.MAX_REST,
             attExported: _attendanceExported,
+            lastGameDay: S.lastGameDay,
             exportedGameNums: [..._exportedGameNums],
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
@@ -1460,6 +1551,7 @@ function applyStateData(data) {
     S.gameLog = Array.isArray(data.gameLog) ? data.gameLog : [];
     S._cid = data._cid || 0; S._pid = data._pid || 0; S._gid = data._gid || 0;
     if (typeof data.restLimit === 'number') CONFIG.MAX_REST = data.restLimit;
+    S.lastGameDay = data.lastGameDay || '';
     _attendanceExported = !!data.attExported;
     _exportedGameNums = new Set(Array.isArray(data.exportedGameNums) ? data.exportedGameNums : []);
     return S.courts.length > 0 || S.players.length > 0;
@@ -1585,6 +1677,7 @@ function checkAttendanceExportedFromSheet() {
         window[cb] = function(r) {
             clearTimeout(to); delete window[cb]; sc.remove();
             try {
+                if (r?.status === 'error') { resolve(null); return; }
                 const rows = r?.table?.rows || [];
                 const today = todayStr();
                 const found = rows.some(row => gvizCellDateStr((row.c || [])[0]) === today);
@@ -1640,7 +1733,25 @@ function doResetData() {
 }
 
 /** 운동 종료: 오늘 데이터를 로컬 + 시트에서 완전히 삭제하고 처음 상태로 */
-function showEndSessionModal() {
+function showEndSessionModal(confirmed = false) {
+    // 오늘 매칭한 흔적(끝난 게임 · 진행 중 · 대기 게임)이 하나라도 있으면 먼저 알림
+    const playing = S.courts.filter(c => c.game).length;
+    const traces = [
+        S.gameLog.length && `끝난 게임 ${S.gameLog.length}개`,
+        playing && `진행 중 ${playing}개`,
+        S.queue.length && `대기 게임 ${S.queue.length}개`,
+    ].filter(Boolean);
+    if (traces.length && confirmed !== true) {
+        const gamesDone = S.gameLog.every(g => _exportedGameNums.has(g.gameNum));
+        showNotice({
+            title:'오늘 매칭한 기록이 있습니다', head:traces.join(' · '),
+            info:S.gameLog.length ? `출석 저장 ${_attendanceExported ? '완료' : '안 됨'} · 게임 기록 내보내기 ${gamesDone ? '완료' : '안 됨'}` : '',
+            desc:`종료하면 앱에서 모두 지워집니다.${playing ? '<br>진행 중인 게임은 끝내야 기록에 남습니다.' : ''}`,
+            sub:{ label:'그래도 종료', fn:() => showEndSessionModal(true) },
+            main:{ label:'돌아가기' },
+        });
+        return;
+    }
     const warn = $('#endSessionWarn');
     if (warn) {
         const notExported = !_attendanceExported;
@@ -1655,7 +1766,8 @@ async function doEndSession() {
     try {
         if (withExport) {
             const played = S.players.filter(p => p.gameCount > 0);
-            if (played.length && CONFIG.APPS_SCRIPT_URL) await saveAttendanceToSheet(played);
+            // 자동 저장 등으로 이미 시트에 있으면 중복으로 넣지 않음
+            if (played.length && CONFIG.APPS_SCRIPT_URL && !((await checkAttendanceExportedFromSheet()) ?? _attendanceExported)) await saveAttendanceToSheet(played);
             await exportGamesToSheet();
             showLoading('게임 종료 중...');
         }
@@ -1762,4 +1874,5 @@ document.addEventListener('DOMContentLoaded', async () => {
         applyRuleUI();
         renderAll();
     }
+    startAutoAttendance();
 });
